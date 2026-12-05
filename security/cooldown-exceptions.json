@@ -1,0 +1,24 @@
+{
+  "_readme": "Dependency versions younger than minAgeDays fail CI. An exception is allowed ONLY for a security or soundness fix: it needs the advisory id (GHSA, CVE, RUSTSEC, or UPSTREAM-YANK-<pkg>#<issue> when all older versions were yanked), a reason, who approved it and an expiry date. Remove the entry once the version is older than minAgeDays (the check warns about unused entries).",
+  "minAgeDays": 14,
+  "exceptions": [
+    {
+      "ecosystem": "npm",
+      "name": "cross-spawn",
+      "version": "7.1.2",
+      "advisory": "GHSA-ghv9-86vm-4v8m",
+      "reason": "Fixes critical Windows batch file command injection in cross-spawn 7.0.0-7.0.6",
+      "approvedBy": "Sebastian Jung",
+      "expires": "2026-12-13"
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "pin-project-lite",
+      "version": "0.2.19",
+      "advisory": "UPSTREAM-YANK-pin-project-lite#100",
+      "reason": "Fixes Pin drop-guarantee soundness bug; upstream yanked all prior 0.2.10-0.2.18 releases (https://github.com/taiki-e/pin-project-lite/issues/100)",
+      "approvedBy": "Sebastian Jung",
+      "expires": "2026-12-16"
+    }
+  ]
+}

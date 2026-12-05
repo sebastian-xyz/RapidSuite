@@ -1,0 +1,97 @@
+{
+  "app": {
+    "name": "RapidSuite"
+  },
+  "badge": {
+    "optional": "optional"
+  },
+  "common": {
+    "apply": "Übernehmen",
+    "applyAnyway": "Trotzdem übernehmen",
+    "cancel": "Abbrechen"
+  },
+  "errors": {
+    "configWrite": "Einstellungen konnten nicht gespeichert werden.",
+    "unknown": "Ein unerwarteter Fehler ist aufgetreten."
+  },
+  "footer": {
+    "langDe": "DE",
+    "langEn": "EN",
+    "language": "Sprache",
+    "minimizeAfterLaunch": "Nach App-Start minimieren",
+    "themeToDark": "Dunkles Design",
+    "themeToLight": "Helles Design"
+  },
+  "header": {
+    "eyebrow": "RapidRAW-Ökosystem",
+    "foundCount": "{{count}} von {{total}} gefunden",
+    "rescan": "Erneut suchen",
+    "scanning": "Suche läuft…",
+    "subtitle": "Jede App an ihrem Platz – von der Speicherkarte bis zum Export.",
+    "title": "Dein Workflow"
+  },
+  "menu": {
+    "changePath": "Pfad ändern…",
+    "changePathHint": "Andere Programmdatei wählen",
+    "close": "Menü schließen",
+    "get": "Holen",
+    "more": "Weitere Aktionen",
+    "resetPath": "Automatisch erkennen",
+    "setPath": "Pfad setzen…",
+    "setPathHint": "Programmdatei auswählen"
+  },
+  "pathDialog": {
+    "browse": "Durchsuchen…",
+    "executable": "Programmdatei",
+    "getLink": "Noch nicht installiert? Holen",
+    "hint": "Windows: .exe · macOS: .app · Linux: AppImage, Binary oder Flatpak-ID",
+    "introChange": "Der Launcher startet {{name}} über diese Programmdatei. Wähle eine andere, z. B. eine portable Version oder einen Entwicklungs-Build.",
+    "introSet": "RapidSuite hat {{name}} an den üblichen Installationsorten nicht gefunden. Wähle die Programmdatei aus – der Launcher merkt sich den Pfad.",
+    "nameMismatch": "Das sieht nicht nach {{name}} aus.",
+    "noRelease": "Download folgt mit dem ersten Release",
+    "notExecutable": "Keine ausführbare Datei.",
+    "notFound": "Datei nicht gefunden.",
+    "placeholder": "Pfad zur Programmdatei…",
+    "resetPath": "Manuellen Pfad zurücksetzen",
+    "searched": "Automatisch durchsucht",
+    "titleChange": "Pfad für {{name}} ändern",
+    "titleSet": "Pfad für {{name}} setzen",
+    "valid": "{{name}} erkannt – bereit zum Übernehmen."
+  },
+  "searched": {
+    "desktopFiles": "Desktop-Einträge (.desktop)",
+    "envPath": "PATH-Umgebungsvariable",
+    "flatpak": "Flatpak-Installationen",
+    "spotlight": "macOS Spotlight",
+    "windowsRegistry": "Windows-Deinstallations-Registry"
+  },
+  "status": {
+    "configCorrupted": "Einstellungsdatei war beschädigt und wurde gesichert. Standardwerte wiederhergestellt.",
+    "installed": "Installiert",
+    "launchFailed": "{{name}} wurde nicht gestartet.",
+    "launching": "Wird gestartet",
+    "notFound": "Nicht gefunden",
+    "notReleased": "Release folgt in Kürze",
+    "running": "Läuft"
+  },
+  "tagline": {
+    "locate": "Geo-Daten setzen",
+    "raw": "RAWs entwickeln",
+    "ready": "Importieren & sichern",
+    "select": "Schnell sichten",
+    "timelapse": "Zeitraffer erstellen"
+  },
+  "tile": {
+    "launch": "Starten",
+    "launchLabel": "{{name}} starten",
+    "setup": "Einrichten",
+    "setupLabel": "{{name}} nicht gefunden – Holen oder Pfad setzen",
+    "starting": "Startet…",
+    "switchLabel": "Zu {{name}} wechseln",
+    "switchTo": "Wechseln"
+  },
+  "window": {
+    "close": "Schließen",
+    "minimize": "Minimieren"
+  }
+}
