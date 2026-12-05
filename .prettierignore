@@ -1,0 +1,11 @@
+node_modules
+dist
+coverage
+src-tauri
+icons
+scripts
+security
+.github
+README.md
+LICENSE
+package-lock.json

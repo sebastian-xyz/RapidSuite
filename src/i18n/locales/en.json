@@ -1,0 +1,97 @@
+{
+  "app": {
+    "name": "RapidSuite"
+  },
+  "badge": {
+    "optional": "optional"
+  },
+  "common": {
+    "apply": "Apply",
+    "applyAnyway": "Apply anyway",
+    "cancel": "Cancel"
+  },
+  "errors": {
+    "configWrite": "Could not save settings.",
+    "unknown": "An unexpected error occurred."
+  },
+  "footer": {
+    "langDe": "DE",
+    "langEn": "EN",
+    "language": "Language",
+    "minimizeAfterLaunch": "Minimize after launching an app",
+    "themeToDark": "Dark theme",
+    "themeToLight": "Light theme"
+  },
+  "header": {
+    "eyebrow": "RapidRAW ecosystem",
+    "foundCount": "{{count}} of {{total}} found",
+    "rescan": "Scan again",
+    "scanning": "Scanning…",
+    "subtitle": "Every app in its place – from memory card to export.",
+    "title": "Your workflow"
+  },
+  "menu": {
+    "changePath": "Change path…",
+    "changePathHint": "Choose a different executable",
+    "close": "Close menu",
+    "get": "Get",
+    "more": "More actions",
+    "resetPath": "Reset to auto-detect",
+    "setPath": "Set path…",
+    "setPathHint": "Choose the executable"
+  },
+  "pathDialog": {
+    "browse": "Browse…",
+    "executable": "Executable",
+    "getLink": "Not installed yet? Get it",
+    "hint": "Windows: .exe · macOS: .app · Linux: AppImage, binary or Flatpak ID",
+    "introChange": "The launcher starts {{name}} from this executable. Pick a different one, e.g. a portable version or a dev build.",
+    "introSet": "RapidSuite couldn’t find {{name}} in the usual install locations. Pick the executable – the launcher will remember the path.",
+    "nameMismatch": "This doesn’t look like {{name}}.",
+    "noRelease": "Download available with the first release",
+    "notExecutable": "Not an executable.",
+    "notFound": "File not found.",
+    "placeholder": "Path to executable…",
+    "resetPath": "Reset manual path",
+    "searched": "Searched automatically",
+    "titleChange": "Change path for {{name}}",
+    "titleSet": "Set path for {{name}}",
+    "valid": "{{name}} detected – ready to apply."
+  },
+  "searched": {
+    "desktopFiles": "Desktop entries (.desktop)",
+    "envPath": "PATH environment variable",
+    "flatpak": "Flatpak installations",
+    "spotlight": "macOS Spotlight",
+    "windowsRegistry": "Windows Uninstall Registry"
+  },
+  "status": {
+    "configCorrupted": "Settings file was corrupted and backed up. Defaults restored.",
+    "installed": "Installed",
+    "launchFailed": "{{name}} didn’t start.",
+    "launching": "Launching",
+    "notFound": "Not found",
+    "notReleased": "Release coming soon",
+    "running": "Running"
+  },
+  "tagline": {
+    "locate": "Set geodata",
+    "raw": "Develop RAWs",
+    "ready": "Ingest & back up",
+    "select": "Quick review",
+    "timelapse": "Create timelapses"
+  },
+  "tile": {
+    "launch": "Launch",
+    "launchLabel": "Launch {{name}}",
+    "setup": "Set up",
+    "setupLabel": "{{name}} not found – get it or set its path",
+    "starting": "Starting…",
+    "switchLabel": "Switch to {{name}}",
+    "switchTo": "Switch to"
+  },
+  "window": {
+    "close": "Close",
+    "minimize": "Minimize"
+  }
+}
