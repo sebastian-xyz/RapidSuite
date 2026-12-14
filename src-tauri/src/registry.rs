@@ -55,7 +55,7 @@ pub const APPS: &[AppDef] = &[
     AppDef {
         id: AppId::Select,
         name: "RapidSelect",
-        get_url: None,
+        get_url: Some("https://github.com/sebastian-xyz/rapidselect"),
         optional: false,
         bundle_id: None,
         flatpak_id: None,
@@ -64,7 +64,7 @@ pub const APPS: &[AppDef] = &[
     AppDef {
         id: AppId::Locate,
         name: "RapidLocate",
-        get_url: None,
+        get_url: Some("https://github.com/sebastian-xyz/RapidLocate"),
         optional: true,
         bundle_id: None,
         flatpak_id: None,

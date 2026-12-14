@@ -3,15 +3,6 @@
   "minAgeDays": 14,
   "exceptions": [
     {
-      "ecosystem": "npm",
-      "name": "cross-spawn",
-      "version": "7.1.2",
-      "advisory": "GHSA-ghv9-86vm-4v8m",
-      "reason": "Fixes critical Windows batch file command injection in cross-spawn 7.0.0-7.0.6",
-      "approvedBy": "Sebastian Jung",
-      "expires": "2026-12-13"
-    },
-    {
       "ecosystem": "cargo",
       "name": "pin-project-lite",
       "version": "0.2.19",
