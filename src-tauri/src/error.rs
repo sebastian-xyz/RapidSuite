@@ -33,6 +33,10 @@ pub enum AppError {
     /// Internal state lock was poisoned.
     #[error("internal state lock poisoned")]
     StatePoisoned,
+
+    /// A background worker task panicked or was cancelled.
+    #[error("background task failed: {0}")]
+    TaskFailed(String),
 }
 
 impl AppError {
@@ -46,6 +50,7 @@ impl AppError {
             Self::NoReleaseUrl => "noReleaseUrl",
             Self::OpenUrlFailed(_) => "openUrlFailed",
             Self::StatePoisoned => "unknown",
+            Self::TaskFailed(_) => "taskFailed",
         }
     }
 }
@@ -105,5 +110,13 @@ mod tests {
             "openUrlFailed"
         );
         assert_eq!(AppError::StatePoisoned.code(), "unknown");
+        assert_eq!(
+            AppError::TaskFailed("worker panicked".to_owned()).code(),
+            "taskFailed"
+        );
+
+        let task_json = serde_json::to_value(AppError::TaskFailed("panic".to_owned())).unwrap();
+        assert_eq!(task_json["code"], "taskFailed");
+        assert!(task_json["message"].as_str().unwrap().contains("panic"));
     }
 }

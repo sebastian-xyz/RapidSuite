@@ -1,5 +1,5 @@
 import { Download, Folder, RotateCcw } from 'lucide-react';
-import { useEffect, useRef, type KeyboardEvent } from 'react';
+import { useEffect, useRef, type FocusEvent, type KeyboardEvent, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { formatGetUrlDisplay } from '../lib/appAssets';
@@ -9,10 +9,11 @@ interface AppRowMenuProps {
   app: AppStatus;
   kind: 'setup' | 'more';
   openUpward: boolean;
+  triggerRef?: RefObject<HTMLButtonElement | null>;
   onGet: () => void;
   onSetPath: () => void;
   onResetPath: () => void;
-  onClose: () => void;
+  onClose: (restoreFocus?: boolean) => void;
 }
 
 /** Context dropdown for missing apps ("Get" / "Set path…") and installed apps ("Change path…"). */
@@ -20,6 +21,7 @@ export function AppRowMenu({
   app,
   kind,
   openUpward,
+  triggerRef,
   onGet,
   onSetPath,
   onResetPath,
@@ -39,7 +41,13 @@ export function AppRowMenu({
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
-      onClose();
+      onClose(true);
+      return;
+    }
+
+    if (event.key === 'Tab') {
+      triggerRef?.current?.focus();
+      onClose(false);
       return;
     }
 
@@ -62,14 +70,31 @@ export function AppRowMenu({
     items[nextIndex]?.focus();
   };
 
+  const handleBlur = (event: FocusEvent<HTMLDivElement>) => {
+    const nextTarget = event.relatedTarget as Node | null;
+    if (
+      nextTarget &&
+      (menuRef.current?.contains(nextTarget) || triggerRef?.current?.contains(nextTarget))
+    ) {
+      return;
+    }
+    onClose(false);
+  };
+
   const positionClass = openUpward ? 'bottom-full mb-1.5' : 'top-full mt-1.5';
   const alignClass = kind === 'more' ? 'right-0' : 'right-9';
+  const menuAriaLabel =
+    kind === 'setup'
+      ? t('menu.setupMenuLabel', { name: app.name })
+      : t('menu.moreLabel', { name: app.name });
 
   return (
     <div
       ref={menuRef}
       role="menu"
+      aria-label={menuAriaLabel}
       onKeyDown={handleKeyDown}
+      onBlur={handleBlur}
       className={`absolute ${positionClass} ${alignClass} z-40 w-[264px] rounded-[14px] border border-[var(--color-line)] bg-[var(--color-tile)] p-1.5 shadow-lg`}
     >
       {kind === 'setup' ? (

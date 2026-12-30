@@ -50,6 +50,38 @@ npm run lint
 npm run typecheck
 npm run i18n:check
 
+schema_tree_hash() {
+  node -e '
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const root = "src-tauri/gen/schemas";
+if (!fs.existsSync(root)) {
+  process.stdout.write("missing");
+  process.exit(0);
+}
+const hash = crypto.createHash("sha256");
+function walk(dir) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const full = path.join(dir, entry.name);
+    const rel = path.relative(root, full).split(path.sep).join("/");
+    if (entry.isDirectory()) {
+      hash.update("D:" + rel + "\n");
+      walk(full);
+    } else if (entry.isFile()) {
+      hash.update("F:" + rel + "\n");
+      hash.update(fs.readFileSync(full));
+      hash.update("\n");
+    }
+  }
+}
+walk(root);
+process.stdout.write(hash.digest("hex"));
+'
+}
+
+schemas_before="$(schema_tree_hash)"
+
 step "Rust: format and clippy"
 cargo fmt --manifest-path "$MANIFEST" --all -- --check
 cargo clippy --manifest-path "$MANIFEST" --all-targets --locked -- -D warnings
@@ -57,12 +89,21 @@ cargo clippy --manifest-path "$MANIFEST" --all-targets --locked -- -D warnings
 if ((QUICK == 0)); then
   step "Tests with coverage gates"
   npm run test:coverage
+  npm run test:scripts
   require_cmd cargo-llvm-cov "Install it: cargo install --locked cargo-llvm-cov --version 0.9.1"
   cargo llvm-cov --manifest-path "$MANIFEST" --locked --fail-under-lines 80
 else
   step "Tests"
   npm test
+  npm run test:scripts
   cargo test --manifest-path "$MANIFEST" --locked
 fi
+
+step "Checking Tauri generated schema freshness"
+schemas_after="$(schema_tree_hash)"
+if [[ "$schemas_before" != "$schemas_after" ]]; then
+  die "Generated Tauri schemas in src-tauri/gen/schemas changed during verification. Review the diff and commit the updated schemas."
+fi
+ok "src-tauri/gen/schemas unchanged"
 
 step "All checks passed"

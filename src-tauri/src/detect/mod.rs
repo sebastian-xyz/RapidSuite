@@ -319,7 +319,12 @@ mod tests {
     #[test]
     fn detect_single_app_uses_valid_manual_executable_on_host_os() {
         let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("RapidRAW");
+        let bin_name = if cfg!(target_os = "windows") {
+            "RapidRAW.exe"
+        } else {
+            "RapidRAW"
+        };
+        let bin = dir.path().join(bin_name);
         std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         {

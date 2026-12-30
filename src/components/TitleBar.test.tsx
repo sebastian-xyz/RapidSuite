@@ -29,4 +29,18 @@ describe('TitleBar', () => {
     await user.click(screen.getByRole('button', { name: 'Close' }));
     expect(tauri.closeMainWindow).toHaveBeenCalledTimes(1);
   });
+
+  it('swallows native IPC rejections from minimize and close controls', async () => {
+    vi.mocked(tauri.minimizeMainWindow).mockRejectedValueOnce(new Error('minimize failed'));
+    vi.mocked(tauri.closeMainWindow).mockRejectedValueOnce(new Error('close failed'));
+
+    const user = userEvent.setup();
+    render(<TitleBar />);
+
+    await user.click(screen.getByRole('button', { name: 'Minimize' }));
+    await user.click(screen.getByRole('button', { name: 'Close' }));
+
+    expect(tauri.minimizeMainWindow).toHaveBeenCalledTimes(1);
+    expect(tauri.closeMainWindow).toHaveBeenCalledTimes(1);
+  });
 });

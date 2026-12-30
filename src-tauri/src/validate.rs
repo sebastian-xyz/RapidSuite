@@ -1,10 +1,15 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::registry::{matches_app_name, AppDef};
+
+const EXTERNAL_HELPER_TIMEOUT: Duration = Duration::from_secs(5);
+const SUBPROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Operating system target used by path validation and cross-platform tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,18 +137,110 @@ pub fn is_executable_file_for_os(path: &Path, os: TargetOs) -> bool {
     }
 }
 
+/// Converts a filesystem path into a UTF-8 `String`, rejecting non-UTF-8 paths
+/// instead of lossily mangling them with `U+FFFD`.
+pub(crate) fn path_to_utf8_string(path: &Path) -> Option<String> {
+    path.to_str().map(str::to_owned)
+}
+
+/// Resolves a system helper binary from trusted absolute paths before falling back to `PATH`.
+pub(crate) fn resolve_helper_binary(
+    preferred_paths: &[&str],
+    fallback_name: &str,
+    os: TargetOs,
+) -> PathBuf {
+    for candidate in preferred_paths {
+        let path = Path::new(candidate);
+        if is_executable_file_for_os(path, os) {
+            return path.to_path_buf();
+        }
+    }
+    PathBuf::from(fallback_name)
+}
+
+/// Runs a subprocess with a wall-clock timeout and bounded stdout capture.
+///
+/// Kills and reaps the child if it exceeds `timeout`. Returns `None` if spawning
+/// fails, waiting fails, or the timeout expires.
+pub(crate) fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Option<Output> {
+    cmd.stdin(Stdio::null()).stderr(Stdio::null());
+    if max_stdout_bytes == 0 {
+        cmd.stdout(Stdio::null());
+    } else {
+        cmd.stdout(Stdio::piped());
+    }
+
+    let mut child = cmd.spawn().ok()?;
+
+    let reader_handle = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            while buf.len() < max_stdout_bytes {
+                let remaining = max_stdout_bytes - buf.len();
+                let to_read = remaining.min(chunk.len());
+                match stdout.read(&mut chunk[..to_read]) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            drop(stdout);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                let sleep_for = deadline
+                    .saturating_duration_since(now)
+                    .min(SUBPROCESS_POLL_INTERVAL);
+                std::thread::sleep(sleep_for);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    }?;
+
+    let stdout = match reader_handle {
+        Some(handle) => handle.join().unwrap_or_default(),
+        None => Vec::new(),
+    };
+
+    Some(Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
+}
+
 /// Checks whether a Flatpak application ID is installed on the local system.
 pub fn is_flatpak_installed(flatpak_id: &str) -> bool {
     if !is_flatpak_id(flatpak_id) {
         return false;
     }
-    Command::new("flatpak")
-        .args(["info", flatpak_id])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    let flatpak_bin = resolve_helper_binary(&["/usr/bin/flatpak"], "flatpak", TargetOs::Linux);
+    let mut cmd = Command::new(flatpak_bin);
+    cmd.args(["info", flatpak_id]);
+    run_command_with_timeout(&mut cmd, EXTERNAL_HELPER_TIMEOUT, 0)
+        .is_some_and(|output| output.status.success())
 }
 
 /// Returns the path string that should be stored in `config.json` after validation passes.
@@ -158,7 +255,8 @@ pub fn path_to_store(raw_path: &str, validation: &PathValidation) -> Option<Stri
     let trimmed = raw_path.trim();
     let candidate = Path::new(trimmed);
     if candidate.is_dir() && has_extension_ignore_case(candidate, "app") {
-        return Some(canonical_or_original(candidate).display().to_string());
+        let canonical = canonical_or_original(candidate);
+        return path_to_utf8_string(&canonical);
     }
 
     validation.resolved_path.clone()
@@ -200,8 +298,11 @@ fn validate_windows_path(app: &AppDef, path: &Path) -> PathValidation {
     }
 
     let resolved = canonical_or_original(path);
+    let Some(resolved_str) = path_to_utf8_string(&resolved) else {
+        return PathValidation::error(PathValidationError::NotExecutable);
+    };
     let name_matches = path_matches_app(app, path, &resolved);
-    PathValidation::valid(resolved.display().to_string(), name_matches)
+    PathValidation::valid(resolved_str, name_matches)
 }
 
 fn validate_macos_path(app: &AppDef, path: &Path) -> PathValidation {
@@ -217,8 +318,11 @@ fn validate_macos_path(app: &AppDef, path: &Path) -> PathValidation {
             return PathValidation::error(PathValidationError::NotExecutable);
         }
         let resolved = canonical_or_original(&inner_bin);
+        let Some(resolved_str) = path_to_utf8_string(&resolved) else {
+            return PathValidation::error(PathValidationError::NotExecutable);
+        };
         let name_matches = path_matches_app(app, path, &resolved);
-        return PathValidation::valid(resolved.display().to_string(), name_matches);
+        return PathValidation::valid(resolved_str, name_matches);
     }
 
     if !is_executable_file_for_os(path, TargetOs::MacOs) {
@@ -226,8 +330,11 @@ fn validate_macos_path(app: &AppDef, path: &Path) -> PathValidation {
     }
 
     let resolved = canonical_or_original(path);
+    let Some(resolved_str) = path_to_utf8_string(&resolved) else {
+        return PathValidation::error(PathValidationError::NotExecutable);
+    };
     let name_matches = path_matches_app(app, path, &resolved);
-    PathValidation::valid(resolved.display().to_string(), name_matches)
+    PathValidation::valid(resolved_str, name_matches)
 }
 
 fn validate_linux_path<F>(app: &AppDef, trimmed: &str, flatpak_installed: &F) -> PathValidation
@@ -251,8 +358,11 @@ where
     }
 
     let resolved = canonical_or_original(path);
+    let Some(resolved_str) = path_to_utf8_string(&resolved) else {
+        return PathValidation::error(PathValidationError::NotExecutable);
+    };
     let name_matches = path_matches_app(app, path, &resolved);
-    PathValidation::valid(resolved.display().to_string(), name_matches)
+    PathValidation::valid(resolved_str, name_matches)
 }
 
 fn canonical_or_original(path: &Path) -> PathBuf {
@@ -409,10 +519,8 @@ mod tests {
         let res = validate_app_path_for_os(raw, bundle.to_str().unwrap(), TargetOs::MacOs, &no_fp);
         assert!(res.ok);
         assert_eq!(res.warning, None);
-        assert!(res
-            .resolved_path
-            .unwrap()
-            .ends_with("Contents/MacOS/RapidRAW"));
+        assert!(Path::new(&res.resolved_path.unwrap())
+            .ends_with(Path::new("Contents").join("MacOS").join("RapidRAW")));
 
         let broken_bundle = dir.path().join("Broken.app");
         fs::create_dir_all(&broken_bundle).unwrap();
@@ -425,15 +533,18 @@ mod tests {
         assert!(!broken.ok);
         assert_eq!(broken.error, Some(PathValidationError::NotExecutable));
 
-        let non_exec_bundle = create_macos_bundle(dir.path(), "NoExec.app", "RapidRAW", false);
-        let non_exec = validate_app_path_for_os(
-            raw,
-            non_exec_bundle.to_str().unwrap(),
-            TargetOs::MacOs,
-            &no_fp,
-        );
-        assert!(!non_exec.ok);
-        assert_eq!(non_exec.error, Some(PathValidationError::NotExecutable));
+        #[cfg(unix)]
+        {
+            let non_exec_bundle = create_macos_bundle(dir.path(), "NoExec.app", "RapidRAW", false);
+            let non_exec = validate_app_path_for_os(
+                raw,
+                non_exec_bundle.to_str().unwrap(),
+                TargetOs::MacOs,
+                &no_fp,
+            );
+            assert!(!non_exec.ok);
+            assert_eq!(non_exec.error, Some(PathValidationError::NotExecutable));
+        }
 
         let plain_dir = dir.path().join("SomeFolder");
         fs::create_dir_all(&plain_dir).unwrap();
@@ -459,11 +570,16 @@ mod tests {
         let appimage = dir.path().join("RapidRAW-1.4.2-x86_64.AppImage");
         fs::write(&appimage, b"ELF").unwrap();
 
-        // AppImage without +x must be rejected as notExecutable.
-        let no_x =
-            validate_app_path_for_os(raw, appimage.to_str().unwrap(), TargetOs::Linux, &|_| false);
-        assert!(!no_x.ok);
-        assert_eq!(no_x.error, Some(PathValidationError::NotExecutable));
+        // AppImage without +x must be rejected as notExecutable on Unix (Windows lacks mode bits).
+        #[cfg(unix)]
+        {
+            let no_x =
+                validate_app_path_for_os(raw, appimage.to_str().unwrap(), TargetOs::Linux, &|_| {
+                    false
+                });
+            assert!(!no_x.ok);
+            assert_eq!(no_x.error, Some(PathValidationError::NotExecutable));
+        }
 
         // With +x it passes without nameMismatch.
         make_executable(&appimage);
@@ -523,5 +639,67 @@ mod tests {
 
         let invalid = PathValidation::error(PathValidationError::NotFound);
         assert_eq!(path_to_store("/missing", &invalid), None);
+    }
+
+    #[test]
+    fn resolves_preferred_helper_binary_or_falls_back() {
+        let dir = tempdir().unwrap();
+        let helper = dir.path().join("helper-bin");
+        fs::write(&helper, b"#!/bin/sh\n").unwrap();
+        make_executable(&helper);
+        let helper_str = helper.to_str().unwrap();
+
+        assert_eq!(
+            resolve_helper_binary(
+                &["/definitely/missing/helper", helper_str],
+                "fallback-tool",
+                TargetOs::Linux,
+            ),
+            helper
+        );
+        assert_eq!(
+            resolve_helper_binary(
+                &["/definitely/missing/helper"],
+                "fallback-tool",
+                TargetOs::Linux,
+            ),
+            PathBuf::from("fallback-tool")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_non_utf8_paths_cleanly() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let valid = Path::new("/tmp/RapidRAW");
+        assert_eq!(path_to_utf8_string(valid).as_deref(), Some("/tmp/RapidRAW"));
+
+        let invalid = Path::new(OsStr::from_bytes(b"/tmp/RapidRAW-\xff"));
+        assert_eq!(path_to_utf8_string(invalid), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runs_command_with_timeout_and_bounds_stdout() {
+        let mut fast = Command::new("/bin/sh");
+        fast.args(["-c", "printf hello"]);
+        let output = run_command_with_timeout(&mut fast, Duration::from_secs(2), 64).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"hello");
+
+        let mut bounded = Command::new("/bin/sh");
+        bounded.args(["-c", "printf 0123456789"]);
+        let bounded_out =
+            run_command_with_timeout(&mut bounded, Duration::from_secs(2), 4).unwrap();
+        assert_eq!(bounded_out.stdout, b"0123");
+
+        let mut slow = Command::new("/bin/sh");
+        slow.args(["-c", "sleep 5"]);
+        let start = Instant::now();
+        let timed_out = run_command_with_timeout(&mut slow, Duration::from_millis(80), 64);
+        assert!(timed_out.is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

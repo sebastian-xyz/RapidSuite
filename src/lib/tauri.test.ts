@@ -6,6 +6,11 @@ const showMock = vi.fn();
 const minimizeMock = vi.fn();
 const closeMock = vi.fn();
 const startResizeDraggingMock = vi.fn();
+const outerPositionMock = vi.fn();
+const outerSizeMock = vi.fn();
+const scaleFactorMock = vi.fn();
+const setPositionMock = vi.fn();
+const setSizeMock = vi.fn();
 const openDialogMock = vi.fn();
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -22,6 +27,11 @@ vi.mock('@tauri-apps/api/window', () => ({
     minimize: minimizeMock,
     close: closeMock,
     startResizeDragging: startResizeDraggingMock,
+    outerPosition: outerPositionMock,
+    outerSize: outerSizeMock,
+    scaleFactor: scaleFactorMock,
+    setPosition: setPositionMock,
+    setSize: setSizeMock,
   }),
 }));
 
@@ -30,10 +40,13 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
 }));
 
 import {
+  applyWindowBounds,
   clearAppPath,
   closeMainWindow,
   detectApps,
   getSettings,
+  getWindowBoundsAndScale,
+  isMacOsPlatform,
   isTauriRuntime,
   launchApp,
   listenRunStateChanged,
@@ -69,7 +82,9 @@ describe('tauri wrappers', () => {
     await showMainWindow();
     await minimizeMainWindow();
     await closeMainWindow();
-    await startWindowResizeDragging('East');
+    expect(await startWindowResizeDragging('East')).toBe(false);
+    expect(await getWindowBoundsAndScale()).toBeNull();
+    await applyWindowBounds(10, 20, 800, 600);
     expect(await detectApps()).toEqual([]);
     expect(await validateAppPath('raw', '/missing')).toEqual({
       ok: false,
@@ -156,11 +171,59 @@ describe('tauri wrappers', () => {
     await showMainWindow();
     await minimizeMainWindow();
     await closeMainWindow();
-    await startWindowResizeDragging('SouthEast');
+    startResizeDraggingMock.mockResolvedValueOnce(undefined);
+    expect(await startWindowResizeDragging('SouthEast')).toBe(true);
+
+    startResizeDraggingMock.mockRejectedValueOnce(new Error('NotSupported'));
+    expect(await startWindowResizeDragging('SouthEast')).toBe(false);
+
+    outerPositionMock.mockResolvedValueOnce({ x: 100, y: 200 });
+    outerSizeMock.mockResolvedValueOnce({ width: 1600, height: 1400 });
+    scaleFactorMock.mockResolvedValueOnce(2);
+    expect(await getWindowBoundsAndScale()).toEqual({
+      x: 100,
+      y: 200,
+      width: 1600,
+      height: 1400,
+      scaleFactor: 2,
+    });
+
+    outerPositionMock.mockRejectedValueOnce(new Error('denied'));
+    expect(await getWindowBoundsAndScale()).toBeNull();
+
+    setPositionMock.mockResolvedValueOnce(undefined);
+    setSizeMock.mockResolvedValueOnce(undefined);
+    await applyWindowBounds(10.4, 20.6, 800.2, 600.8);
+    expect(setPositionMock).toHaveBeenCalledWith(expect.objectContaining({ x: 10, y: 21 }));
+    expect(setSizeMock).toHaveBeenCalledWith(expect.objectContaining({ width: 800, height: 601 }));
+
+    // Swallows IPC errors during programmatic resize
+    setPositionMock.mockRejectedValueOnce(new Error('failed'));
+    await expect(applyWindowBounds(0, 0, 800, 600)).resolves.toBeUndefined();
 
     expect(showMock).toHaveBeenCalledTimes(1);
     expect(minimizeMock).toHaveBeenCalledTimes(1);
     expect(closeMock).toHaveBeenCalledTimes(1);
     expect(startResizeDraggingMock).toHaveBeenCalledWith('SouthEast');
+  });
+
+  it('detects macOS desktop platforms accurately', () => {
+    const platformSpy = vi.spyOn(navigator, 'platform', 'get');
+    const uaSpy = vi.spyOn(navigator, 'userAgent', 'get');
+
+    platformSpy.mockReturnValue('MacIntel');
+    uaSpy.mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)');
+    expect(isMacOsPlatform()).toBe(true);
+
+    platformSpy.mockReturnValue('Linux x86_64');
+    uaSpy.mockReturnValue('Mozilla/5.0 (X11; Linux x86_64)');
+    expect(isMacOsPlatform()).toBe(false);
+
+    platformSpy.mockReturnValue('iPhone');
+    uaSpy.mockReturnValue('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)');
+    expect(isMacOsPlatform()).toBe(false);
+
+    platformSpy.mockRestore();
+    uaSpy.mockRestore();
   });
 });

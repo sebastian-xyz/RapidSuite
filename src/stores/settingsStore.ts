@@ -33,6 +33,21 @@ export function applyThemeToDocument(theme: Theme): void {
   }
 }
 
+/** Applies the active language code to the root HTML element. */
+export function applyLanguageToDocument(language: Language): void {
+  if (typeof document !== 'undefined') {
+    document.documentElement.lang = language;
+  }
+}
+
+let settingsWriteQueue: Promise<void> = Promise.resolve();
+
+function enqueueSettingsWrite(task: () => Promise<void>): Promise<void> {
+  const next = settingsWriteQueue.then(task, task);
+  settingsWriteQueue = next.catch(() => {});
+  return next;
+}
+
 function extractErrorCode(error: unknown): string {
   if (typeof error === 'object' && error !== null && 'code' in error) {
     const code = (error as Partial<AppErrorPayload>).code;
@@ -49,6 +64,7 @@ interface SettingsState {
   resolvedTheme: Theme;
   initialized: boolean;
   configCorrupted: boolean;
+  configReadError: boolean;
   errorCode: string | null;
   loadSettings: () => Promise<void>;
   setLanguage: (language: Language) => Promise<void>;
@@ -58,12 +74,16 @@ interface SettingsState {
   dismissNotice: () => void;
 }
 
+const initialLanguage = resolveLanguage(null);
+applyLanguageToDocument(initialLanguage);
+
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   settings: DEFAULT_SETTINGS,
-  resolvedLanguage: resolveLanguage(null),
+  resolvedLanguage: initialLanguage,
   resolvedTheme: resolveTheme(null, systemPrefersDark()),
   initialized: false,
   configCorrupted: false,
+  configReadError: false,
   errorCode: null,
 
   loadSettings: async () => {
@@ -73,6 +93,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       const nextTheme = resolveTheme(response.settings.theme, systemPrefersDark());
 
       applyThemeToDocument(nextTheme);
+      applyLanguageToDocument(nextLanguage);
       await i18n.changeLanguage(nextLanguage);
 
       set({
@@ -81,11 +102,14 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         resolvedTheme: nextTheme,
         initialized: true,
         configCorrupted: response.configCorrupted,
+        configReadError: response.configReadError ?? false,
         errorCode: null,
       });
     } catch (error) {
       const fallbackTheme = resolveTheme(null, systemPrefersDark());
+      const fallbackLanguage = get().resolvedLanguage;
       applyThemeToDocument(fallbackTheme);
+      applyLanguageToDocument(fallbackLanguage);
       set({
         initialized: true,
         resolvedTheme: fallbackTheme,
@@ -94,65 +118,70 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     }
   },
 
-  setLanguage: async (language) => {
-    const previous = get().settings;
-    const previousResolved = get().resolvedLanguage;
-    const nextSettings: Settings = { ...previous, language };
+  setLanguage: (language) =>
+    enqueueSettingsWrite(async () => {
+      const previous = get().settings;
+      const previousResolved = get().resolvedLanguage;
+      const nextSettings: Settings = { ...previous, language };
 
-    set({ settings: nextSettings, resolvedLanguage: language, errorCode: null });
-    await i18n.changeLanguage(language);
+      applyLanguageToDocument(language);
+      set({ settings: nextSettings, resolvedLanguage: language, errorCode: null });
+      await i18n.changeLanguage(language);
 
-    try {
-      const saved = await setSettings(nextSettings);
-      set({ settings: saved });
-    } catch (error) {
-      await i18n.changeLanguage(previousResolved);
-      set({
-        settings: previous,
-        resolvedLanguage: previousResolved,
-        errorCode: extractErrorCode(error),
-      });
-    }
-  },
+      try {
+        const saved = await setSettings(nextSettings);
+        set({ settings: saved });
+      } catch (error) {
+        applyLanguageToDocument(previousResolved);
+        await i18n.changeLanguage(previousResolved);
+        set({
+          settings: previous,
+          resolvedLanguage: previousResolved,
+          errorCode: extractErrorCode(error),
+        });
+      }
+    }),
 
-  toggleTheme: async () => {
-    const previous = get().settings;
-    const previousResolved = get().resolvedTheme;
-    const nextTheme: Theme = previousResolved === 'dark' ? 'light' : 'dark';
-    const nextSettings: Settings = { ...previous, theme: nextTheme };
+  toggleTheme: () =>
+    enqueueSettingsWrite(async () => {
+      const previous = get().settings;
+      const previousResolved = get().resolvedTheme;
+      const nextTheme: Theme = previousResolved === 'dark' ? 'light' : 'dark';
+      const nextSettings: Settings = { ...previous, theme: nextTheme };
 
-    applyThemeToDocument(nextTheme);
-    set({ settings: nextSettings, resolvedTheme: nextTheme, errorCode: null });
+      applyThemeToDocument(nextTheme);
+      set({ settings: nextSettings, resolvedTheme: nextTheme, errorCode: null });
 
-    try {
-      const saved = await setSettings(nextSettings);
-      set({ settings: saved });
-    } catch (error) {
-      applyThemeToDocument(previousResolved);
-      set({
-        settings: previous,
-        resolvedTheme: previousResolved,
-        errorCode: extractErrorCode(error),
-      });
-    }
-  },
+      try {
+        const saved = await setSettings(nextSettings);
+        set({ settings: saved });
+      } catch (error) {
+        applyThemeToDocument(previousResolved);
+        set({
+          settings: previous,
+          resolvedTheme: previousResolved,
+          errorCode: extractErrorCode(error),
+        });
+      }
+    }),
 
-  setMinimizeAfterLaunch: async (enabled) => {
-    const previous = get().settings;
-    const nextSettings: Settings = { ...previous, minimizeAfterLaunch: enabled };
+  setMinimizeAfterLaunch: (enabled) =>
+    enqueueSettingsWrite(async () => {
+      const previous = get().settings;
+      const nextSettings: Settings = { ...previous, minimizeAfterLaunch: enabled };
 
-    set({ settings: nextSettings, errorCode: null });
+      set({ settings: nextSettings, errorCode: null });
 
-    try {
-      const saved = await setSettings(nextSettings);
-      set({ settings: saved });
-    } catch (error) {
-      set({
-        settings: previous,
-        errorCode: extractErrorCode(error),
-      });
-    }
-  },
+      try {
+        const saved = await setSettings(nextSettings);
+        set({ settings: saved });
+      } catch (error) {
+        set({
+          settings: previous,
+          errorCode: extractErrorCode(error),
+        });
+      }
+    }),
 
   syncSystemTheme: (prefersDark) => {
     if (get().settings.theme !== null) {
@@ -164,6 +193,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
 
   dismissNotice: () => {
-    set({ configCorrupted: false, errorCode: null });
+    set({ configCorrupted: false, configReadError: false, errorCode: null });
   },
 }));

@@ -22,13 +22,37 @@ RapidSuite is a compact desktop launcher for the **RapidRAW** photography workfl
 - **Languages and themes:** Includes English and German translations (`i18next`), Light and Dark themes following the system setting, full keyboard navigation, and a frameless resizable window (default `800 x 730`, width `680` to `1100`, minimum height `540`, clamped to 90% of small screens).
 
 
+## Installation
+
+Download the package for your operating system together with `SHA256SUMS` from the GitHub Releases page.
+
+### Verify Checksums
+
+```bash
+# Linux
+sha256sum -c SHA256SUMS --ignore-missing
+
+# macOS
+shasum -a 256 -c SHA256SUMS --ignore-missing
+
+# Windows (PowerShell)
+Get-FileHash .\RapidSuite_*_x64-setup.exe -Algorithm SHA256
+```
+
+### Platform Notes
+
+- **Linux:** Run the AppImage after making it executable (`chmod +x`), or install the `.deb` or `.rpm` package with your system package manager.
+- **macOS:** Open the `.dmg` image and drag **RapidSuite** into `/Applications`, or extract the `.app.zip` archive. If a draft build is ad hoc signed rather than notarized, macOS Gatekeeper will ask for explicit confirmation.
+- **Windows:** Run the NSIS installer (`*-setup.exe`), which installs RapidSuite for the current user.
+
 ## Development
 
 ### Prerequisites
 
-- **Node.js 22 or newer** (`.nvmrc`: 24, npm 11.10 or newer recommended, or pass `--before=YYYY-MM-DD` with npm 10)
+- **Node.js `^22.22.2`, `^24.15.0`, or `>=26.0.0`** (`.nvmrc`: `24.15.0`, npm `11.10.0` or newer recommended, or pass `--before=YYYY-MM-DD` with npm 10)
 - **Rust 1.100.0** (pinned in `rust-toolchain.toml` with `rustfmt`, `clippy`, and `llvm-tools-preview`)
 - System libraries required by [Tauri v2](https://v2.tauri.app/start/prerequisites/)
+- For the full `scripts/verify.sh` gate (not required for `--quick`): `cargo-deny 0.21.0` and `cargo-llvm-cov 0.9.1`
 
 ### Common Commands
 
@@ -36,7 +60,7 @@ RapidSuite is a compact desktop launcher for the **RapidRAW** photography workfl
 npm ci                         # Install locked frontend dependencies
 npm run tauri dev              # Run RapidSuite locally
 scripts/verify.sh --quick      # Cooldown, format, lint, typecheck, i18n, clippy, unit tests
-scripts/verify.sh              # Full CI gate including audits and coverage thresholds
+scripts/verify.sh              # Full CI gate including audits, cargo-deny, and coverage thresholds
 npm run deps:check-updates     # Check direct npm and Cargo updates under the 14-day cooldown
 ```
 

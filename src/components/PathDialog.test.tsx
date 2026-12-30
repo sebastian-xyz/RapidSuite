@@ -145,4 +145,100 @@ describe('PathDialog', () => {
     await user.keyboard('{Escape}');
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('discards stale input and validation when rerendered for a different app', async () => {
+    const onApply = vi.fn().mockResolvedValue(true);
+    const user = userEvent.setup();
+
+    vi.mocked(tauri.validateAppPath).mockImplementation(async (id, path) => {
+      if (id === 'ready' && path === '/opt/RapidReady') {
+        return { ok: true, resolvedPath: path, error: null, warning: null };
+      }
+      return { ok: false, resolvedPath: null, error: 'notFound', warning: null };
+    });
+
+    const appA: AppStatus = {
+      ...MISSING_APP,
+      id: 'ready',
+      name: 'RapidReady',
+    };
+    const appB: AppStatus = {
+      ...MISSING_APP,
+      id: 'select',
+      name: 'RapidSelect',
+    };
+
+    const { rerender } = render(
+      <PathDialog
+        app={appA}
+        onApply={onApply}
+        onReset={vi.fn()}
+        onGet={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByLabelText('Executable');
+    await user.type(input, '/opt/RapidReady');
+    expect(await screen.findByText('RapidReady detected – ready to apply.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled();
+
+    // Rerender same instance with a different app (without unmounting)
+    rerender(
+      <PathDialog
+        app={appB}
+        onApply={onApply}
+        onReset={vi.fn()}
+        onGet={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('Set path for RapidSelect')).toBeInTheDocument();
+    expect(screen.getByLabelText('Executable')).toHaveValue('');
+    expect(screen.queryByText('RapidReady detected – ready to apply.')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Apply' })).toBeDisabled();
+    expect(onApply).not.toHaveBeenCalled();
+  });
+
+  it('traps Tab focus inside the dialog, restores focus on unmount, and handles browse IPC rejection', async () => {
+    const user = userEvent.setup();
+    vi.mocked(tauri.pickExecutableFile).mockRejectedValueOnce(new Error('dialog failed'));
+
+    const trigger = document.createElement('button');
+    trigger.textContent = 'Trigger';
+    document.body.appendChild(trigger);
+    trigger.focus();
+    expect(trigger).toHaveFocus();
+
+    const { unmount } = render(
+      <PathDialog
+        app={MISSING_APP}
+        onApply={vi.fn()}
+        onReset={vi.fn()}
+        onGet={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // Clicking Browse when pickExecutableFile rejects does not throw
+    await user.click(screen.getByRole('button', { name: 'Browse…' }));
+
+    const closeBtn = screen.getByRole('button', { name: 'Close' });
+    const cancelBtn = screen.getByRole('button', { name: 'Cancel' });
+
+    // Shift+Tab from first focusable element wraps to last focusable element (Cancel, since Apply is disabled)
+    closeBtn.focus();
+    await user.tab({ shift: true });
+    expect(cancelBtn).toHaveFocus();
+
+    // Tab from last focusable element wraps back to first focusable element
+    await user.tab();
+    expect(closeBtn).toHaveFocus();
+
+    // Unmounting restores focus to the trigger button
+    unmount();
+    expect(trigger).toHaveFocus();
+    trigger.remove();
+  });
 });

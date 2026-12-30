@@ -8,6 +8,22 @@ import { closeMainWindow, minimizeMainWindow } from '../lib/tauri';
 export function TitleBar() {
   const { t } = useTranslation();
 
+  const handleMinimize = async () => {
+    try {
+      await minimizeMainWindow();
+    } catch {
+      // Ignore native window minimize IPC failures.
+    }
+  };
+
+  const handleClose = async () => {
+    try {
+      await closeMainWindow();
+    } catch {
+      // Ignore native window close IPC failures.
+    }
+  };
+
   return (
     <header
       data-tauri-drag-region
@@ -30,7 +46,7 @@ export function TitleBar() {
       <div className="flex items-center gap-1">
         <button
           type="button"
-          onClick={() => void minimizeMainWindow()}
+          onClick={() => void handleMinimize()}
           aria-label={t('window.minimize')}
           title={t('window.minimize')}
           className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--color-muted)] transition-colors hover:bg-[var(--color-hover)] hover:text-[var(--color-text)]"
@@ -39,7 +55,7 @@ export function TitleBar() {
         </button>
         <button
           type="button"
-          onClick={() => void closeMainWindow()}
+          onClick={() => void handleClose()}
           aria-label={t('window.close')}
           title={t('window.close')}
           className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--color-muted)] transition-colors hover:bg-[var(--color-close-hover-bg)] hover:text-[var(--color-close-hover-text)]"

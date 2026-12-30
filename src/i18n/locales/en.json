@@ -36,9 +36,11 @@
     "close": "Close menu",
     "get": "Get",
     "more": "More actions",
+    "moreLabel": "More actions for {{name}}",
     "resetPath": "Reset to auto-detect",
     "setPath": "Set path…",
-    "setPathHint": "Choose the executable"
+    "setPathHint": "Choose the executable",
+    "setupMenuLabel": "Setup options for {{name}}"
   },
   "pathDialog": {
     "browse": "Browse…",
@@ -67,6 +69,7 @@
   },
   "status": {
     "configCorrupted": "Settings file was corrupted and backed up. Defaults restored.",
+    "configReadError": "Could not read settings file. Existing file was kept untouched.",
     "installed": "Installed",
     "launchFailed": "{{name}} didn’t start.",
     "launching": "Launching",
@@ -83,6 +86,7 @@
   },
   "tile": {
     "launch": "Launch",
+    "launchingLabel": "Launching {{name}}",
     "launchLabel": "Launch {{name}}",
     "setup": "Set up",
     "setupLabel": "{{name}} not found – get it or set its path",

@@ -48,10 +48,14 @@ if (-not $SkipVerify) {
   npm run typecheck; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   npm run i18n:check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   npm run test:coverage; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  npm run test:scripts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   cargo test --manifest-path src-tauri/Cargo.toml --locked; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
+
+$nsisDir = 'src-tauri/target/release/bundle/nsis'
+if (Test-Path $nsisDir) { Remove-Item -Recurse -Force $nsisDir }
 
 Write-Step 'Building Windows NSIS installer'
 npm run tauri build -- --bundles nsis
@@ -63,7 +67,9 @@ $outDir = Join-Path 'dist' (Join-Path $version 'windows')
 if (Test-Path $outDir) { Remove-Item -Recurse -Force $outDir }
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-$nsisDir = 'src-tauri/target/release/bundle/nsis'
+if (-not (Test-Path $nsisDir)) {
+  throw "No NSIS bundle directory found at $nsisDir"
+}
 $installers = @(Get-ChildItem -Path $nsisDir -Filter '*.exe' -File)
 if ($installers.Count -eq 0) {
   throw "No NSIS installer (.exe) found in $nsisDir"

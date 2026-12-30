@@ -158,4 +158,73 @@ describe('appsStore', () => {
     await useAppsStore.getState().openGet('raw');
     expect(tauri.openGetUrl).toHaveBeenCalledWith('raw');
   });
+
+  it('does not overwrite a newer saveAppPath or resetAppPath when a slow detect() resolves later', async () => {
+    useAppsStore.setState({
+      apps: [
+        makeApp({ id: 'raw', path: '/old/RapidRAW' }),
+        makeApp({ id: 'ready', name: 'RapidReady', path: '/old/RapidReady' }),
+      ],
+    });
+
+    let resolveDetect!: (value: AppStatus[]) => void;
+    vi.mocked(tauri.detectApps).mockImplementationOnce(
+      () =>
+        new Promise<AppStatus[]>((resolve) => {
+          resolveDetect = resolve;
+        }),
+    );
+
+    const detectPromise = useAppsStore.getState().detect();
+
+    vi.mocked(tauri.setAppPath).mockResolvedValueOnce(
+      makeApp({
+        id: 'raw',
+        path: '/custom/RapidRAW',
+        customPath: '/custom/RapidRAW',
+        source: 'manual',
+      }),
+    );
+    await useAppsStore.getState().saveAppPath('raw', '/custom/RapidRAW');
+
+    vi.mocked(tauri.clearAppPath).mockResolvedValueOnce(
+      makeApp({
+        id: 'ready',
+        name: 'RapidReady',
+        installed: false,
+        path: null,
+        customPath: null,
+        source: null,
+      }),
+    );
+    await useAppsStore.getState().resetAppPath('ready');
+
+    // Now the stale detect() finishes with outdated paths
+    resolveDetect([
+      makeApp({ id: 'raw', path: '/stale/RapidRAW', source: 'auto' }),
+      makeApp({ id: 'ready', name: 'RapidReady', path: '/stale/RapidReady', source: 'auto' }),
+    ]);
+    await detectPromise;
+
+    const raw = useAppsStore.getState().apps.find((a) => a.id === 'raw');
+    const ready = useAppsStore.getState().apps.find((a) => a.id === 'ready');
+    expect(raw?.path).toBe('/custom/RapidRAW');
+    expect(raw?.source).toBe('manual');
+    expect(ready?.installed).toBe(false);
+    expect(ready?.path).toBeNull();
+  });
+
+  it('does not carry over stale running state when detected app path changes', async () => {
+    useAppsStore.setState({
+      apps: [makeApp({ id: 'raw', path: '/old/RapidRAW', runState: 'running' })],
+    });
+
+    vi.mocked(tauri.detectApps).mockResolvedValueOnce([
+      makeApp({ id: 'raw', installed: true, path: '/new/RapidRAW', runState: 'idle' }),
+    ]);
+
+    await useAppsStore.getState().detect();
+    expect(useAppsStore.getState().apps[0]?.path).toBe('/new/RapidRAW');
+    expect(useAppsStore.getState().apps[0]?.runState).toBe('idle');
+  });
 });

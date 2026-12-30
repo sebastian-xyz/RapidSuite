@@ -36,9 +36,11 @@
     "close": "Menü schließen",
     "get": "Holen",
     "more": "Weitere Aktionen",
+    "moreLabel": "Weitere Aktionen für {{name}}",
     "resetPath": "Automatisch erkennen",
     "setPath": "Pfad setzen…",
-    "setPathHint": "Programmdatei auswählen"
+    "setPathHint": "Programmdatei auswählen",
+    "setupMenuLabel": "Einrichtungsoptionen für {{name}}"
   },
   "pathDialog": {
     "browse": "Durchsuchen…",
@@ -67,6 +69,7 @@
   },
   "status": {
     "configCorrupted": "Einstellungsdatei war beschädigt und wurde gesichert. Standardwerte wiederhergestellt.",
+    "configReadError": "Einstellungsdatei konnte nicht gelesen werden. Bestehende Datei blieb unverändert.",
     "installed": "Installiert",
     "launchFailed": "{{name}} wurde nicht gestartet.",
     "launching": "Wird gestartet",
@@ -83,6 +86,7 @@
   },
   "tile": {
     "launch": "Starten",
+    "launchingLabel": "{{name}} wird gestartet",
     "launchLabel": "{{name}} starten",
     "setup": "Einrichten",
     "setupLabel": "{{name}} nicht gefunden – Holen oder Pfad setzen",

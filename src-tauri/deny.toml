@@ -5,13 +5,15 @@
 all-features = true
 
 [advisories]
-# Every RUSTSEC advisory fails the build. An ignore entry needs the id, a reason
-# and a review date, e.g. { id = "RUSTSEC-2026-0000", reason = "not reachable: ..., review 2027-01-31" }
-ignore = []
+# cargo-deny 0.21 denies all RUSTSEC vulnerability and notice advisories by default unless
+# listed in `ignore`. An ignore entry needs the id, a reason, and a review date, e.g.:
+# { id = "RUSTSEC-2026-0000", reason = "not reachable: ..., review 2027-01-31" }
+unmaintained = "workspace"
 yanked = "deny"
+ignore = []
 
 [licenses]
-# Audited against Cargo.lock (482 crates). RapidSuite itself is AGPL-3.0-only;
+# Audited against Cargo.lock. RapidSuite itself is AGPL-3.0-only;
 # all third-party crates are permissive or weak-copyleft (MPL-2.0) compatible with AGPL-3.0.
 allow = [
   "AGPL-3.0-only",

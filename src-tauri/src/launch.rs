@@ -9,13 +9,17 @@ use std::process::{Command, Stdio};
 use crate::error::AppError;
 use crate::registry::AppDef;
 use crate::validate::{
-    is_flatpak_id, path_to_store, validate_app_path, PathValidationError, TargetOs,
+    is_flatpak_id, path_to_store, resolve_helper_binary, validate_app_path, PathValidationError,
+    TargetOs,
 };
 
 #[cfg(windows)]
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 #[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+const TRUSTED_MACOS_OPEN: &str = "/usr/bin/open";
+const TRUSTED_LINUX_FLATPAK: &str = "/usr/bin/flatpak";
 
 /// Platform-specific command specification built from a validated target path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +28,11 @@ pub struct LaunchPlan {
     pub args: Vec<String>,
     pub working_dir: Option<PathBuf>,
     pub strip_appimage_env: bool,
+    pub direct_spawn: bool,
+}
+
+fn resolve_trusted_helper(trusted_path: &str, fallback_name: &str, os: TargetOs) -> PathBuf {
+    resolve_helper_binary(&[trusted_path], fallback_name, os)
 }
 
 /// Builds a detached `Command` plan for a validated executable path or Flatpak ID.
@@ -37,6 +46,7 @@ pub fn build_launch_plan(target: &str, os: TargetOs, running_as_appimage: bool) 
                 args: Vec::new(),
                 working_dir,
                 strip_appimage_env: false,
+                direct_spawn: true,
             }
         }
         TargetOs::MacOs => {
@@ -49,10 +59,11 @@ pub fn build_launch_plan(target: &str, os: TargetOs, running_as_appimage: bool) 
 
             if is_bundle {
                 LaunchPlan {
-                    program: PathBuf::from("open"),
+                    program: resolve_trusted_helper(TRUSTED_MACOS_OPEN, "open", TargetOs::MacOs),
                     args: vec!["-a".to_owned(), target.to_owned()],
                     working_dir: None,
                     strip_appimage_env: false,
+                    direct_spawn: false,
                 }
             } else {
                 let exe = PathBuf::from(target);
@@ -62,16 +73,22 @@ pub fn build_launch_plan(target: &str, os: TargetOs, running_as_appimage: bool) 
                     args: Vec::new(),
                     working_dir,
                     strip_appimage_env: false,
+                    direct_spawn: true,
                 }
             }
         }
         TargetOs::Linux => {
             if is_flatpak_id(target) {
                 LaunchPlan {
-                    program: PathBuf::from("flatpak"),
+                    program: resolve_trusted_helper(
+                        TRUSTED_LINUX_FLATPAK,
+                        "flatpak",
+                        TargetOs::Linux,
+                    ),
                     args: vec!["run".to_owned(), target.to_owned()],
                     working_dir: None,
                     strip_appimage_env: running_as_appimage,
+                    direct_spawn: false,
                 }
             } else {
                 let exe = PathBuf::from(target);
@@ -81,6 +98,7 @@ pub fn build_launch_plan(target: &str, os: TargetOs, running_as_appimage: bool) 
                     args: Vec::new(),
                     working_dir,
                     strip_appimage_env: running_as_appimage,
+                    direct_spawn: true,
                 }
             }
         }
@@ -88,7 +106,10 @@ pub fn build_launch_plan(target: &str, os: TargetOs, running_as_appimage: bool) 
 }
 
 /// Validates and spawns an ecosystem app detached from RapidSuite.
-pub fn launch_app_target(app: &AppDef, stored_path: &str) -> Result<(), AppError> {
+///
+/// Returns `Ok(Some(pid))` for direct binary spawns and `Ok(None)` for helper-launched
+/// targets (such as macOS `open -a` or Linux `flatpak run`).
+pub fn launch_app_target(app: &AppDef, stored_path: &str) -> Result<Option<u32>, AppError> {
     let validation = validate_app_path(app, stored_path);
     let Some(canonical_target) = path_to_store(stored_path, &validation) else {
         return Err(AppError::InvalidPath(
@@ -102,7 +123,9 @@ pub fn launch_app_target(app: &AppDef, stored_path: &str) -> Result<(), AppError
 }
 
 /// Spawns a `LaunchPlan` detached from stdin/stdout/stderr and reaps Unix children asynchronously.
-pub fn spawn_detached(plan: &LaunchPlan) -> Result<(), AppError> {
+///
+/// Returns `Ok(Some(pid))` when `plan.direct_spawn` is true, or `Ok(None)` for wrapper helpers.
+pub fn spawn_detached(plan: &LaunchPlan) -> Result<Option<u32>, AppError> {
     let mut command = Command::new(&plan.program);
     command
         .args(&plan.args)
@@ -131,6 +154,12 @@ pub fn spawn_detached(plan: &LaunchPlan) -> Result<(), AppError> {
         .spawn()
         .map_err(|err| AppError::LaunchFailed(err.to_string()))?;
 
+    let spawned_pid = if plan.direct_spawn {
+        Some(child.id())
+    } else {
+        None
+    };
+
     #[cfg(not(windows))]
     {
         std::thread::spawn(move || {
@@ -141,7 +170,7 @@ pub fn spawn_detached(plan: &LaunchPlan) -> Result<(), AppError> {
     #[cfg(windows)]
     let _ = &mut child;
 
-    Ok(())
+    Ok(spawned_pid)
 }
 
 #[cfg(test)]
@@ -165,6 +194,7 @@ mod tests {
         );
         assert!(plan.args.is_empty());
         assert!(!plan.strip_appimage_env);
+        assert!(plan.direct_spawn);
     }
 
     #[test]
@@ -173,28 +203,56 @@ mod tests {
         let bundle = dir.path().join("RapidRAW.app");
         fs::create_dir_all(&bundle).unwrap();
 
+        let expected_open = resolve_trusted_helper(TRUSTED_MACOS_OPEN, "open", TargetOs::MacOs);
         let bundle_plan = build_launch_plan(bundle.to_str().unwrap(), TargetOs::MacOs, false);
-        assert_eq!(bundle_plan.program, PathBuf::from("open"));
+        assert_eq!(bundle_plan.program, expected_open);
         assert_eq!(bundle_plan.args, vec!["-a", bundle.to_str().unwrap()]);
+        assert!(!bundle_plan.direct_spawn);
 
         let bin = dir.path().join("rapidraw");
         fs::write(&bin, b"bin").unwrap();
         let direct_plan = build_launch_plan(bin.to_str().unwrap(), TargetOs::MacOs, false);
         assert_eq!(direct_plan.program, bin);
         assert!(direct_plan.args.is_empty());
+        assert!(direct_plan.direct_spawn);
     }
 
     #[test]
     fn builds_linux_plans_for_flatpak_and_appimage_env_cleanup() {
+        let expected_flatpak =
+            resolve_trusted_helper(TRUSTED_LINUX_FLATPAK, "flatpak", TargetOs::Linux);
         let fp_plan = build_launch_plan("io.github.CyberTimon.RapidRAW", TargetOs::Linux, true);
-        assert_eq!(fp_plan.program, PathBuf::from("flatpak"));
+        assert_eq!(fp_plan.program, expected_flatpak);
         assert_eq!(fp_plan.args, vec!["run", "io.github.CyberTimon.RapidRAW"]);
         assert!(fp_plan.strip_appimage_env);
+        assert!(!fp_plan.direct_spawn);
 
         let bin_plan = build_launch_plan("/usr/bin/RapidRAW", TargetOs::Linux, false);
         assert_eq!(bin_plan.program, PathBuf::from("/usr/bin/RapidRAW"));
         assert_eq!(bin_plan.working_dir, Some(PathBuf::from("/usr/bin")));
         assert!(!bin_plan.strip_appimage_env);
+        assert!(bin_plan.direct_spawn);
+    }
+
+    #[test]
+    fn resolves_trusted_helper_path_when_present_else_falls_back() {
+        let dir = tempdir().unwrap();
+        let helper = dir.path().join("flatpak");
+        fs::write(&helper, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        assert_eq!(
+            resolve_trusted_helper(helper.to_str().unwrap(), "flatpak", TargetOs::Linux),
+            helper
+        );
+        assert_eq!(
+            resolve_trusted_helper("/nonexistent/trusted/helper", "flatpak", TargetOs::Linux),
+            PathBuf::from("flatpak")
+        );
     }
 
     #[test]
@@ -214,7 +272,7 @@ mod tests {
             .join("self_exit.sh");
         fs::set_permissions(&fixture, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let result = launch_app_target(find_app(AppId::Raw), fixture.to_str().unwrap());
-        assert!(result.is_ok());
+        let pid = launch_app_target(find_app(AppId::Raw), fixture.to_str().unwrap()).unwrap();
+        assert!(pid.is_some());
     }
 }

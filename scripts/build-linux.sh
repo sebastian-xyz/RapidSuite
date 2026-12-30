@@ -29,6 +29,29 @@ done
 
 [[ "$(uname -s)" == "Linux" ]] || die "build-linux.sh runs on Linux only."
 
+[[ -n "$BUNDLES" ]] || die "--bundles must not be empty"
+[[ "$BUNDLES" != ,* && "$BUNDLES" != *, && "$BUNDLES" != *,,* ]] || die "invalid --bundles value: '$BUNDLES'"
+IFS=',' read -r -a requested_bundles <<<"$BUNDLES"
+unique_bundles=()
+for raw_bundle in "${requested_bundles[@]}"; do
+  bundle="${raw_bundle// /}"
+  case "$bundle" in
+    appimage | deb | rpm) ;;
+    *) die "unknown bundle type: '$bundle' (allowed: appimage, deb, rpm)" ;;
+  esac
+  already_added=0
+  for existing in ${unique_bundles[@]+"${unique_bundles[@]}"}; do
+    if [[ "$existing" == "$bundle" ]]; then
+      already_added=1
+      break
+    fi
+  done
+  if ((already_added == 0)); then
+    unique_bundles+=("$bundle")
+  fi
+done
+BUNDLES="$(IFS=','; echo "${unique_bundles[*]}")"
+
 # Tauri v2 prerequisites, see https://v2.tauri.app/start/prerequisites/
 distro_family() {
   local id="" like=""
@@ -86,6 +109,9 @@ else
   "$(dirname "${BASH_SOURCE[0]}")/verify.sh"
 fi
 
+bundle_dir="src-tauri/target/release/bundle"
+rm -rf "$bundle_dir/appimage" "$bundle_dir/deb" "$bundle_dir/rpm"
+
 step "Building bundles: $BUNDLES"
 # Note: the AppImage bundler downloads linuxdeploy at build time.
 npm run tauri build -- --bundles "$BUNDLES"
@@ -95,9 +121,17 @@ version="$(app_version)"
 out="dist/$version/linux"
 rm -rf "$out"
 mkdir -p "$out"
-bundle_dir="src-tauri/target/release/bundle"
+artifacts=()
 shopt -s nullglob
-artifacts=("$bundle_dir"/appimage/*.AppImage "$bundle_dir"/deb/*.deb "$bundle_dir"/rpm/*.rpm)
+for bundle in "${unique_bundles[@]}"; do
+  case "$bundle" in
+    appimage) matched=("$bundle_dir"/appimage/*.AppImage) ;;
+    deb) matched=("$bundle_dir"/deb/*.deb) ;;
+    rpm) matched=("$bundle_dir"/rpm/*.rpm) ;;
+  esac
+  ((${#matched[@]})) || die "requested bundle '$bundle' produced no artifacts in $bundle_dir/$bundle"
+  artifacts+=("${matched[@]}")
+done
 shopt -u nullglob
 ((${#artifacts[@]})) || die "no bundles found in $bundle_dir"
 cp "${artifacts[@]}" "$out/"

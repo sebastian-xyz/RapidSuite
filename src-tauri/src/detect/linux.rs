@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 
 use crate::detect::{AutoDetectResult, SearchedLocation};
 use crate::registry::{matches_app_name, AppDef};
-use crate::validate::{is_executable_file_for_os, is_flatpak_id, is_flatpak_installed, TargetOs};
+use crate::validate::{
+    is_executable_file_for_os, is_flatpak_id, is_flatpak_installed, path_to_utf8_string, TargetOs,
+};
 
 /// Injectable filesystem roots for Linux application discovery.
 #[derive(Debug, Clone)]
@@ -88,10 +90,12 @@ where
     let mut searched = vec![SearchedLocation::EnvPath];
     for dir in &env.path_dirs {
         if let Some(found) = find_binary_in_dir(dir, app.exe_names) {
-            return AutoDetectResult {
-                path: Some(found.display().to_string()),
-                searched,
-            };
+            if let Some(path) = path_to_utf8_string(&found) {
+                return AutoDetectResult {
+                    path: Some(path),
+                    searched,
+                };
+            }
         }
     }
 
@@ -99,10 +103,12 @@ where
         value: env.usr_bin.display().to_string(),
     });
     if let Some(found) = find_binary_in_dir(&env.usr_bin, app.exe_names) {
-        return AutoDetectResult {
-            path: Some(found.display().to_string()),
-            searched,
-        };
+        if let Some(path) = path_to_utf8_string(&found) {
+            return AutoDetectResult {
+                path: Some(path),
+                searched,
+            };
+        }
     }
 
     let opt_app_dir = env.opt_dir.join(app.name);
@@ -110,10 +116,12 @@ where
         value: opt_app_dir.display().to_string(),
     });
     if let Some(found) = find_binary_in_dir(&opt_app_dir, app.exe_names) {
-        return AutoDetectResult {
-            path: Some(found.display().to_string()),
-            searched,
-        };
+        if let Some(path) = path_to_utf8_string(&found) {
+            return AutoDetectResult {
+                path: Some(path),
+                searched,
+            };
+        }
     }
 
     if let Some(flatpak_id) = app.flatpak_id {
@@ -131,10 +139,12 @@ where
             value: dir.display().to_string(),
         });
         if let Some(found) = find_appimage_in_dir(dir, app) {
-            return AutoDetectResult {
-                path: Some(found.display().to_string()),
-                searched,
-            };
+            if let Some(path) = path_to_utf8_string(&found) {
+                return AutoDetectResult {
+                    path: Some(path),
+                    searched,
+                };
+            }
         }
     }
 
@@ -160,7 +170,7 @@ fn find_binary_in_dir(dir: &Path, exe_names: &[&str]) -> Option<PathBuf> {
     // Exact match first (respects case-sensitive names such as Debian's `RapidRAW`).
     for exe in exe_names {
         let exact = dir.join(exe);
-        if is_executable_file_for_os(&exact, TargetOs::Linux) {
+        if is_executable_file_for_os(&exact, TargetOs::Linux) && exact.to_str().is_some() {
             return Some(exact);
         }
     }
@@ -168,7 +178,7 @@ fn find_binary_in_dir(dir: &Path, exe_names: &[&str]) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if !is_executable_file_for_os(&path, TargetOs::Linux) {
+        if !is_executable_file_for_os(&path, TargetOs::Linux) || path.to_str().is_none() {
             continue;
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -188,13 +198,17 @@ where
 {
     let sys_export = env.system_flatpak_exports.join(flatpak_id);
     if is_executable_file_for_os(&sys_export, TargetOs::Linux) {
-        return Some(sys_export.display().to_string());
+        if let Some(path) = path_to_utf8_string(&sys_export) {
+            return Some(path);
+        }
     }
 
     if let Some(ref user_exports) = env.user_flatpak_exports {
         let user_export = user_exports.join(flatpak_id);
         if is_executable_file_for_os(&user_export, TargetOs::Linux) {
-            return Some(user_export.display().to_string());
+            if let Some(path) = path_to_utf8_string(&user_export) {
+                return Some(path);
+            }
         }
     }
 
@@ -215,7 +229,10 @@ fn find_appimage_in_dir(dir: &Path, app: &AppDef) -> Option<PathBuf> {
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("appimage"));
-            if !is_appimage || !is_executable_file_for_os(path, TargetOs::Linux) {
+            if !is_appimage
+                || !is_executable_file_for_os(path, TargetOs::Linux)
+                || path.to_str().is_none()
+            {
                 return false;
             }
             path.file_name()
@@ -249,7 +266,9 @@ where
                 continue;
             };
             if let Some(exec_value) = parse_matching_desktop_exec(&content, app.name) {
-                if let Some(resolved) = resolve_desktop_exec(&exec_value, env, flatpak_installed) {
+                if let Some(resolved) =
+                    resolve_desktop_exec(app, &exec_value, env, flatpak_installed)
+                {
                     return Some(resolved);
                 }
             }
@@ -293,7 +312,25 @@ pub fn parse_matching_desktop_exec(content: &str, app_name: &str) -> Option<Stri
     }
 }
 
+fn is_desktop_field_code(token: &str) -> bool {
+    matches!(
+        token,
+        "%f" | "%F" | "%u" | "%U" | "%d" | "%D" | "%n" | "%N" | "%i" | "%c" | "%k" | "%v" | "%m"
+    )
+}
+
+fn is_flatpak_command(token: &str) -> bool {
+    if token == "flatpak" {
+        return true;
+    }
+    let is_abs = Path::new(token).is_absolute() || token.starts_with('/');
+    is_abs
+        && !token.contains("..")
+        && Path::new(token).file_name().and_then(|name| name.to_str()) == Some("flatpak")
+}
+
 fn resolve_desktop_exec<F>(
+    app: &AppDef,
     exec_value: &str,
     env: &LinuxEnv,
     flatpak_installed: &F,
@@ -301,57 +338,149 @@ fn resolve_desktop_exec<F>(
 where
     F: Fn(&str) -> bool,
 {
-    let tokens = split_exec_tokens(exec_value);
+    let tokens = split_exec_tokens(exec_value)?;
     let first = tokens.first()?;
+    if first.is_empty() {
+        return None;
+    }
 
-    if first == "flatpak" || first.ends_with("/flatpak") {
-        if let Some(fp_id) = tokens.iter().skip(1).find(|tok| is_flatpak_id(tok)) {
-            if flatpak_installed(fp_id) {
-                return Some(fp_id.clone());
-            }
+    if is_flatpak_command(first) {
+        if tokens.get(1).map(String::as_str) != Some("run") {
+            return None;
+        }
+        let rest = &tokens[2..];
+        let fp_id_idx = rest.iter().position(|tok| is_flatpak_id(tok))?;
+        if !rest[..fp_id_idx].iter().all(|tok| tok.starts_with('-')) {
+            return None;
+        }
+        if !rest[fp_id_idx + 1..]
+            .iter()
+            .all(|tok| is_desktop_field_code(tok) || matches!(tok.as_str(), "@@" | "@@u"))
+        {
+            return None;
+        }
+        let fp_id = &rest[fp_id_idx];
+        let matches_identity = app.flatpak_id.is_some_and(|expected| expected == fp_id)
+            || fp_id
+                .rsplit('.')
+                .next()
+                .is_some_and(|segment| matches_app_name(app, segment));
+        if matches_identity && flatpak_installed(fp_id) {
+            return Some(fp_id.clone());
         }
         return None;
     }
 
+    // RapidSuite launches direct binaries without extra arguments, so reject wrapper
+    // commands (e.g. `env FOO=bar ...`, `sh -c ...`) or entries requiring fixed flags.
+    if !tokens[1..].iter().all(|tok| is_desktop_field_code(tok)) {
+        return None;
+    }
+
     let candidate = Path::new(first);
-    if candidate.is_absolute() {
-        if is_executable_file_for_os(candidate, TargetOs::Linux) {
-            return Some(candidate.display().to_string());
+    if candidate.is_absolute() || first.starts_with('/') {
+        let matches_identity = candidate
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| matches_app_name(app, name));
+        if matches_identity && is_executable_file_for_os(candidate, TargetOs::Linux) {
+            return path_to_utf8_string(candidate);
         }
+        return None;
+    }
+
+    // Reject relative tokens containing path separators or traversal segments so
+    // `dir.join(first)` can never escape searched `PATH` directories.
+    if first == "." || first == ".." || first.contains(['/', '\\']) {
+        return None;
+    }
+    if !matches_app_name(app, first) {
         return None;
     }
 
     for dir in &env.path_dirs {
         let resolved = dir.join(first);
-        if is_executable_file_for_os(&resolved, TargetOs::Linux) {
-            return Some(resolved.display().to_string());
+        if !is_executable_file_for_os(&resolved, TargetOs::Linux) {
+            continue;
+        }
+        let safe_target = match (fs::canonicalize(dir), fs::canonicalize(&resolved)) {
+            (Ok(canon_dir), Ok(canon_resolved)) => {
+                canon_resolved.starts_with(&canon_dir)
+                    || canon_resolved
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| matches_app_name(app, name))
+            }
+            _ => false,
+        };
+        if !safe_target {
+            continue;
+        }
+        if let Some(path) = path_to_utf8_string(&resolved) {
+            return Some(path);
         }
     }
     None
 }
 
-fn split_exec_tokens(input: &str) -> Vec<String> {
+fn split_exec_tokens(input: &str) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
+    let mut in_token = false;
     let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
 
-    for ch in input.chars() {
+    while let Some(ch) = chars.next() {
         match (quote, ch) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), c) => current.push(c),
-            (None, '"' | '\'') => quote = Some(ch),
+            (Some('"'), '\\') => {
+                // Per freedesktop Desktop Entry spec, `\"`, `` \` ``, `\$`, and `\\` are
+                // unescaped inside double quotes; keep other backslashes literal.
+                match chars.peek().copied() {
+                    Some(next @ ('"' | '`' | '$' | '\\')) => {
+                        chars.next();
+                        current.push(next);
+                    }
+                    Some(_) => current.push('\\'),
+                    None => return None,
+                }
+                in_token = true;
+            }
+            (Some(q), c) if c == q => {
+                quote = None;
+            }
+            (Some(_), c) => {
+                current.push(c);
+                in_token = true;
+            }
+            (None, '\\') => {
+                let escaped = chars.next()?;
+                current.push(escaped);
+                in_token = true;
+            }
+            (None, '"' | '\'') => {
+                quote = Some(ch);
+                in_token = true;
+            }
             (None, c) if c.is_whitespace() => {
-                if !current.is_empty() {
+                if in_token {
                     tokens.push(std::mem::take(&mut current));
+                    in_token = false;
                 }
             }
-            (None, c) => current.push(c),
+            (None, c) => {
+                current.push(c);
+                in_token = true;
+            }
         }
     }
-    if !current.is_empty() {
+
+    if quote.is_some() {
+        return None;
+    }
+    if in_token {
         tokens.push(current);
     }
-    tokens
+    Some(tokens)
 }
 
 #[cfg(test)]
@@ -464,11 +593,11 @@ mod tests {
         let custom_bin = dir.path().join("custom dir").join("rapidselect-bin");
         write_executable(&custom_bin);
         let desktop_file = dir.path().join("desktop").join("rapidselect.desktop");
+        let escaped_bin = custom_bin.to_str().unwrap().replace('\\', "\\\\");
         fs::write(
             &desktop_file,
             format!(
-                "[Desktop Entry]\nType=Application\nName=RapidSelect\nExec=\"{}\" %U\n",
-                custom_bin.display()
+                "[Desktop Entry]\nType=Application\nName=RapidSelect\nExec=\"{escaped_bin}\" %U\n"
             ),
         )
         .unwrap();
@@ -526,15 +655,126 @@ mod tests {
         assert_eq!(fp_res.path.as_deref(), Some(sys_export.to_str().unwrap()));
 
         // Bare Exec= command resolved via PATH + ignores comments and other desktop sections
-        let bare_bin = dir.path().join("path_bin").join("custom-locate-runner");
+        let bare_bin = dir.path().join("path_bin").join("rapidlocate-runner");
         write_executable(&bare_bin);
         fs::create_dir_all(dir.path().join("desktop")).unwrap();
         fs::write(
             dir.path().join("desktop").join("locate.desktop"),
-            "# comment\n[Desktop Entry]\nName=RapidLocate\nExec=custom-locate-runner %f\n[Desktop Action Extra]\nExec=/invalid\n",
+            "# comment\n[Desktop Entry]\nName=RapidLocate\nExec=rapidlocate-runner %f\n[Desktop Action Extra]\nExec=/invalid\n",
         )
         .unwrap();
         let bare_res = detect_app_with_flatpak(find_app(AppId::Locate), &env, &|_| false);
         assert_eq!(bare_res.path.as_deref(), Some(bare_bin.to_str().unwrap()));
+    }
+
+    #[test]
+    fn rejects_desktop_exec_wrappers_extra_args_and_relative_paths() {
+        let dir = tempdir().unwrap();
+        let env = empty_env(dir.path());
+        fs::create_dir_all(dir.path().join("desktop")).unwrap();
+
+        let fake_env = dir.path().join("bin").join("env");
+        write_executable(&fake_env);
+        let raw_bin = dir.path().join("opt_custom").join("RapidRAW");
+        write_executable(&raw_bin);
+
+        // Wrapper command (`env FOO=bar /opt/RapidRAW --flag`) must be rejected, not return `env`.
+        let fake_env_esc = fake_env.to_str().unwrap().replace('\\', "\\\\");
+        let raw_bin_esc = raw_bin.to_str().unwrap().replace('\\', "\\\\");
+        assert_eq!(
+            resolve_desktop_exec(
+                find_app(AppId::Raw),
+                &format!("\"{fake_env_esc}\" FOO=bar \"{raw_bin_esc}\" --flag"),
+                &env,
+                &|_| false,
+            ),
+            None
+        );
+
+        // Direct binary with required extra flag must be rejected because RapidSuite launches
+        // without extra arguments.
+        assert_eq!(
+            resolve_desktop_exec(
+                find_app(AppId::Raw),
+                &format!("\"{raw_bin_esc}\" --required-flag"),
+                &env,
+                &|_| false,
+            ),
+            None
+        );
+
+        // Relative path traversal (`../outside/RapidRAW` or `./RapidRAW`) must be rejected even
+        // when the target exists relative to a PATH entry.
+        let outside_bin = dir.path().join("outside").join("RapidRAW");
+        write_executable(&outside_bin);
+        fs::create_dir_all(&env.path_dirs[0]).unwrap();
+        assert_eq!(
+            resolve_desktop_exec(find_app(AppId::Raw), "../outside/RapidRAW", &env, &|_| {
+                false
+            }),
+            None
+        );
+        assert_eq!(
+            resolve_desktop_exec(find_app(AppId::Raw), "./RapidRAW", &env, &|_| false),
+            None
+        );
+
+        // Unrelated absolute binary without extra flags must also be rejected.
+        let unrelated_bin = dir.path().join("opt_custom").join("other-tool");
+        write_executable(&unrelated_bin);
+        let unrelated_esc = unrelated_bin.to_str().unwrap().replace('\\', "\\\\");
+        assert_eq!(
+            resolve_desktop_exec(
+                find_app(AppId::Raw),
+                &format!("\"{unrelated_esc}\" %U"),
+                &env,
+                &|_| false,
+            ),
+            None
+        );
+
+        // Unrelated Flatpak ID or Flatpak with extra app flag must be rejected.
+        assert_eq!(
+            resolve_desktop_exec(
+                find_app(AppId::Raw),
+                "/usr/bin/flatpak run org.other.UnrelatedApp %F",
+                &env,
+                &|_| true,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_desktop_exec(
+                find_app(AppId::Raw),
+                "/usr/bin/flatpak run io.github.CyberTimon.RapidRAW --flag",
+                &env,
+                &|_| true,
+            ),
+            None
+        );
+
+        // Valid quoted path with spaces and trailing freedesktop field code is accepted.
+        let select_bin = dir.path().join("custom dir").join("rapidselect");
+        write_executable(&select_bin);
+        let select_esc = select_bin.to_str().unwrap().replace('\\', "\\\\");
+        assert_eq!(
+            resolve_desktop_exec(
+                find_app(AppId::Select),
+                &format!("\"{select_esc}\" %U"),
+                &env,
+                &|_| false,
+            ),
+            Some(select_bin.to_str().unwrap().to_owned())
+        );
+
+        // Escaped quotes/spaces and malformed unclosed quote handling.
+        assert_eq!(
+            split_exec_tokens(r#""/opt/My \"App\"/RapidRAW" %f"#),
+            Some(vec![
+                r#"/opt/My "App"/RapidRAW"#.to_owned(),
+                "%f".to_owned(),
+            ])
+        );
+        assert_eq!(split_exec_tokens("\"/unclosed/RapidRAW"), None);
     }
 }

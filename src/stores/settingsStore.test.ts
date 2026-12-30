@@ -13,6 +13,7 @@ describe('settingsStore', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     document.documentElement.dataset.theme = 'light';
+    document.documentElement.lang = 'en';
     await i18n.changeLanguage('en');
     useSettingsStore.setState({
       settings: DEFAULT_SETTINGS,
@@ -46,10 +47,11 @@ describe('settingsStore', () => {
     expect(state.settings.minimizeAfterLaunch).toBe(false);
     expect(state.configCorrupted).toBe(true);
     expect(i18n.language).toBe('de');
+    expect(document.documentElement.lang).toBe('de');
     expect(document.documentElement.dataset.theme).toBe('dark');
   });
 
-  it('switches language and reverts on save error', async () => {
+  it('switches language, syncs document.documentElement.lang, and reverts on save error', async () => {
     vi.mocked(tauri.setSettings).mockResolvedValueOnce({
       language: 'de',
       minimizeAfterLaunch: true,
@@ -59,6 +61,7 @@ describe('settingsStore', () => {
     await useSettingsStore.getState().setLanguage('de');
     expect(useSettingsStore.getState().resolvedLanguage).toBe('de');
     expect(i18n.language).toBe('de');
+    expect(document.documentElement.lang).toBe('de');
 
     vi.mocked(tauri.setSettings).mockRejectedValueOnce({ code: 'configWrite' });
     await useSettingsStore.getState().setLanguage('en');
@@ -67,6 +70,7 @@ describe('settingsStore', () => {
     expect(state.resolvedLanguage).toBe('de');
     expect(state.errorCode).toBe('configWrite');
     expect(i18n.language).toBe('de');
+    expect(document.documentElement.lang).toBe('de');
   });
 
   it('toggles theme and persists preference', async () => {
@@ -111,5 +115,65 @@ describe('settingsStore', () => {
     useSettingsStore.getState().dismissNotice();
     expect(useSettingsStore.getState().configCorrupted).toBe(false);
     expect(useSettingsStore.getState().errorCode).toBeNull();
+  });
+
+  it('serializes overlapping settings writes so earlier failures do not clobber later writes', async () => {
+    const resolvers: Array<() => void> = [];
+    const callOrder: string[] = [];
+
+    vi.mocked(tauri.setSettings).mockImplementation(
+      (settings) =>
+        new Promise((resolve, reject) => {
+          const idx = callOrder.length;
+          callOrder.push(
+            `lang=${String(settings.language)},min=${String(settings.minimizeAfterLaunch)},theme=${String(settings.theme)}`,
+          );
+          resolvers.push(() => {
+            if (idx === 0) {
+              reject({ code: 'configWrite' });
+            } else {
+              resolve(settings);
+            }
+          });
+        }),
+    );
+
+    const first = useSettingsStore.getState().setLanguage('de');
+    const second = useSettingsStore.getState().setMinimizeAfterLaunch(false);
+    const third = useSettingsStore.getState().toggleTheme();
+
+    // Wait for first queued write to start; second and third must wait
+    await vi.waitFor(() => {
+      expect(callOrder).toHaveLength(1);
+    });
+    expect(callOrder[0]).toBe('lang=de,min=true,theme=null');
+
+    // Reject first write -> rolls back language to null ('en'), then starts second write
+    resolvers[0]?.();
+    await vi.waitFor(() => {
+      expect(callOrder).toHaveLength(2);
+    });
+    expect(callOrder[1]).toBe('lang=null,min=false,theme=null');
+
+    // Resolve second write -> starts third write with updated minimizeAfterLaunch=false
+    resolvers[1]?.();
+    await vi.waitFor(() => {
+      expect(callOrder).toHaveLength(3);
+    });
+    expect(callOrder[2]).toBe('lang=null,min=false,theme=dark');
+
+    resolvers[2]?.();
+    await Promise.all([first, second, third]);
+
+    const finalState = useSettingsStore.getState();
+    expect(finalState.settings).toEqual({
+      language: null,
+      minimizeAfterLaunch: false,
+      theme: 'dark',
+    });
+    expect(finalState.resolvedLanguage).toBe('en');
+    expect(finalState.resolvedTheme).toBe('dark');
+    expect(document.documentElement.lang).toBe('en');
+    expect(document.documentElement.dataset.theme).toBe('dark');
   });
 });

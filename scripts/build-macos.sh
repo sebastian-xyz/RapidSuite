@@ -57,8 +57,10 @@ done
 ok "${RUST_TARGETS[*]}"
 
 step "Signing"
+SIGNED=0
 NOTARIZE=0
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" || -n "${APPLE_CERTIFICATE:-}" ]]; then
+  SIGNED=1
   info "signing with ${APPLE_SIGNING_IDENTITY:-the certificate from APPLE_CERTIFICATE}"
   if [[ -n "${APPLE_API_ISSUER:-}" && -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_KEY_PATH:-}" ]] ||
     [[ -n "${APPLE_ID:-}" && -n "${APPLE_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
@@ -68,6 +70,7 @@ if [[ -n "${APPLE_SIGNING_IDENTITY:-}" || -n "${APPLE_CERTIFICATE:-}" ]]; then
     warn "no notarization credentials: Gatekeeper will warn on other Macs."
   fi
 elif ((ADHOC)); then
+  SIGNED=1
   export APPLE_SIGNING_IDENTITY="-"
   warn "ad-hoc signature only: fine for local testing, not for distribution."
 else
@@ -82,6 +85,9 @@ else
   "$(dirname "${BASH_SOURCE[0]}")/verify.sh"
 fi
 
+bundle_dir="src-tauri/target/$TARGET/release/bundle"
+rm -rf "$bundle_dir/dmg" "$bundle_dir/macos"
+
 step "Building $TARGET"
 npm run tauri build -- --target "$TARGET" --bundles app,dmg
 
@@ -90,21 +96,29 @@ version="$(app_version)"
 out="dist/$version/macos"
 rm -rf "$out"
 mkdir -p "$out"
-bundle_dir="src-tauri/target/$TARGET/release/bundle"
 shopt -s nullglob
 dmgs=("$bundle_dir"/dmg/*.dmg)
 apps=("$bundle_dir"/macos/*.app)
 shopt -u nullglob
 ((${#dmgs[@]})) || die "no .dmg found in $bundle_dir/dmg"
-cp "${dmgs[@]}" "$out/"
-for app in ${apps[@]+"${apps[@]}"}; do
-  ditto -c -k --keepParent "$app" "$out/$(basename "$app" .app)_${version}_${ARCH}.app.zip"
-  if [[ "${APPLE_SIGNING_IDENTITY:-}" != "" ]]; then
-    codesign --verify --deep --strict "$app" && ok "codesign verified: $(basename "$app")"
+((${#apps[@]})) || die "no .app found in $bundle_dir/macos"
+for app in "${apps[@]}"; do
+  if ((SIGNED)); then
+    if ! codesign --verify --deep --strict "$app"; then
+      die "codesign verification failed for $(basename "$app")"
+    fi
+    ok "codesign verified: $(basename "$app")"
   fi
   if ((NOTARIZE)); then
-    spctl --assess --type execute -vv "$app" && ok "Gatekeeper accepts $(basename "$app")"
+    if ! spctl --assess --type execute -vv "$app"; then
+      die "Gatekeeper assessment failed for $(basename "$app")"
+    fi
+    ok "Gatekeeper accepts $(basename "$app")"
   fi
+done
+cp "${dmgs[@]}" "$out/"
+for app in "${apps[@]}"; do
+  ditto -c -k --keepParent "$app" "$out/$(basename "$app" .app)_${version}_${ARCH}.app.zip"
 done
 (
   cd "$out"

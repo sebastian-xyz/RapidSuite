@@ -104,13 +104,15 @@ export function AppRow({
     : app.runState === 'running'
       ? t('tile.switchLabel', { name: app.name })
       : app.runState === 'launching'
-        ? t('status.launching')
+        ? t('tile.launchingLabel', { name: app.name })
         : t('tile.launchLabel', { name: app.name });
 
-  const handleCloseMenu = () => {
+  const handleCloseMenu = (restoreFocus = true) => {
     const trigger = isMoreOpen ? moreButtonRef.current : tileButtonRef.current;
     onCloseMenu();
-    trigger?.focus();
+    if (restoreFocus) {
+      trigger?.focus();
+    }
   };
 
   return (
@@ -229,8 +231,8 @@ export function AppRow({
             <button
               ref={moreButtonRef}
               type="button"
-              aria-label={t('menu.more')}
-              title={t('menu.more')}
+              aria-label={t('menu.moreLabel', { name: app.name })}
+              title={t('menu.moreLabel', { name: app.name })}
               aria-haspopup="menu"
               aria-expanded={isMoreOpen}
               onClick={() => onToggleMoreMenu(app.id)}
@@ -246,6 +248,7 @@ export function AppRow({
             app={app}
             kind={activeMenuKind}
             openUpward={openMenuUpward}
+            triggerRef={isMoreOpen ? moreButtonRef : tileButtonRef}
             onGet={() => onGet(app.id)}
             onSetPath={() => onSetPath(app.id)}
             onResetPath={() => onResetPath(app.id)}

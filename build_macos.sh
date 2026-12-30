@@ -84,6 +84,7 @@ fi
 step "Collecting release executable"
 version="$(app_version)"
 out="dist/$version/macos"
+rm -rf "$out"
 mkdir -p "$out"
 out_name="rapidsuite"
 if [[ "$ARCH" != "native" ]]; then
@@ -94,7 +95,11 @@ chmod +x "$out/$out_name"
 
 if ((ADHOC)); then
   codesign --force --sign - "$out/$out_name"
-  codesign --verify --strict "$out/$out_name" && ok "ad-hoc codesign verified"
+  if ! codesign --verify --strict "$out/$out_name"; then
+    rm -f "$out/$out_name"
+    die "ad-hoc codesign verification failed"
+  fi
+  ok "ad-hoc codesign verified"
 fi
 
 (

@@ -1,9 +1,16 @@
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 use crate::detect::{AutoDetectResult, SearchedLocation};
 use crate::registry::AppDef;
-use crate::validate::{is_executable_file_for_os, read_macos_bundle_executable, TargetOs};
+use crate::validate::{
+    is_executable_file_for_os, path_to_utf8_string, read_macos_bundle_executable,
+    resolve_helper_binary, run_command_with_timeout, TargetOs,
+};
+
+const SPOTLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
+const SPOTLIGHT_MAX_STDOUT_BYTES: usize = 1024 * 1024;
 
 /// Injectable directory roots for macOS `.app` bundle detection.
 #[derive(Debug, Clone)]
@@ -60,10 +67,12 @@ where
     });
     let sys_candidate = env.system_applications.join(&bundle_name);
     if is_valid_macos_bundle(&sys_candidate) {
-        return AutoDetectResult {
-            path: Some(sys_candidate.display().to_string()),
-            searched,
-        };
+        if let Some(path) = path_to_utf8_string(&sys_candidate) {
+            return AutoDetectResult {
+                path: Some(path),
+                searched,
+            };
+        }
     }
 
     if let Some(ref user_apps) = env.user_applications {
@@ -72,10 +81,12 @@ where
         });
         let user_candidate = user_apps.join(&bundle_name);
         if is_valid_macos_bundle(&user_candidate) {
-            return AutoDetectResult {
-                path: Some(user_candidate.display().to_string()),
-                searched,
-            };
+            if let Some(path) = path_to_utf8_string(&user_candidate) {
+                return AutoDetectResult {
+                    path: Some(path),
+                    searched,
+                };
+            }
         }
     }
 
@@ -83,10 +94,12 @@ where
         searched.push(SearchedLocation::Spotlight);
         for candidate in spotlight(bundle_id) {
             if is_valid_macos_bundle(&candidate) {
-                return AutoDetectResult {
-                    path: Some(candidate.display().to_string()),
-                    searched,
-                };
+                if let Some(path) = path_to_utf8_string(&candidate) {
+                    return AutoDetectResult {
+                        path: Some(path),
+                        searched,
+                    };
+                }
             }
         }
     }
@@ -110,11 +123,12 @@ pub fn is_valid_macos_bundle(bundle_path: &Path) -> bool {
 
 fn query_spotlight_bundle_id(bundle_id: &str) -> Vec<PathBuf> {
     let query = format!("kMDItemCFBundleIdentifier == '{bundle_id}'");
-    let Ok(output) = Command::new("mdfind")
-        .arg(query)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
+    let mdfind_bin = resolve_helper_binary(&["/usr/bin/mdfind"], "mdfind", TargetOs::MacOs);
+    let mut cmd = Command::new(mdfind_bin);
+    cmd.arg(query);
+
+    let Some(output) =
+        run_command_with_timeout(&mut cmd, SPOTLIGHT_TIMEOUT, SPOTLIGHT_MAX_STDOUT_BYTES)
     else {
         return Vec::new();
     };
@@ -127,11 +141,17 @@ fn query_spotlight_bundle_id(bundle_id: &str) -> Vec<PathBuf> {
 }
 
 fn parse_spotlight_output(stdout: &[u8]) -> Vec<PathBuf> {
-    String::from_utf8_lossy(stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(PathBuf::from)
+    stdout
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let text = std::str::from_utf8(line).ok()?.trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(text))
+            }
+        })
         .collect()
 }
 
@@ -242,7 +262,9 @@ mod tests {
         assert!(!is_valid_macos_bundle(&empty_bundle));
 
         assert_eq!(
-            parse_spotlight_output(b" /Applications/RapidRAW.app \n\n/Users/a/RapidRAW.app\n"),
+            parse_spotlight_output(
+                b" /Applications/RapidRAW.app \n\n/invalid/\xff/RapidRAW.app\n/Users/a/RapidRAW.app\r\n"
+            ),
             vec![
                 PathBuf::from("/Applications/RapidRAW.app"),
                 PathBuf::from("/Users/a/RapidRAW.app"),

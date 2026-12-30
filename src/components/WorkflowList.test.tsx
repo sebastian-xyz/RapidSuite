@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -130,8 +130,8 @@ describe('WorkflowList', () => {
     expect(screen.getAllByRole('img', { name: 'Not found' })).toHaveLength(2);
     expect(screen.getAllByText('optional')).toHaveLength(2);
 
-    // Launching tile is disabled
-    expect(screen.getByRole('button', { name: 'Launching' })).toBeDisabled();
+    // Launching tile is disabled and includes app name in accessible label
+    expect(screen.getByRole('button', { name: 'Launching RapidLocate' })).toBeDisabled();
 
     // Installed idle tile launches
     await user.click(screen.getByRole('button', { name: 'Launch RapidReady' }));
@@ -150,10 +150,11 @@ describe('WorkflowList', () => {
       <Harness onLaunch={vi.fn()} onGet={onGet} onSetPath={onSetPath} onResetPath={vi.fn()} />,
     );
 
-    // Unreleased app (RapidSelect): Get is disabled
+    // Unreleased app (RapidSelect): Get is disabled and menu has accessible name
     await user.click(
       screen.getByRole('button', { name: 'RapidSelect not found – get it or set its path' }),
     );
+    expect(screen.getByRole('menu', { name: 'Setup options for RapidSelect' })).toBeInTheDocument();
     const disabledGet = screen.getByRole('menuitem', { name: /Get/i });
     expect(disabledGet).toBeDisabled();
     expect(screen.getByText('Release coming soon')).toBeInTheDocument();
@@ -192,24 +193,33 @@ describe('WorkflowList', () => {
       <Harness onLaunch={vi.fn()} onGet={vi.fn()} onSetPath={vi.fn()} onResetPath={onResetPath} />,
     );
 
-    const moreButtons = screen.getAllByRole('button', { name: 'More actions' });
-    const firstMore = moreButtons[0];
-    expect(firstMore).toBeDefined();
-    if (firstMore) {
-      await user.click(firstMore);
-    }
+    const firstMore = screen.getByRole('button', { name: 'More actions for RapidReady' });
+    await user.click(firstMore);
 
+    expect(screen.getByRole('menu', { name: 'More actions for RapidReady' })).toBeInTheDocument();
     expect(screen.getByRole('menuitem', { name: /Change path…/i })).toBeInTheDocument();
     const resetItem = screen.getByRole('menuitem', { name: 'Reset to auto-detect' });
     await user.click(resetItem);
     expect(onResetPath).toHaveBeenCalledWith('ready');
 
     // Re-open and close via outside click
-    if (firstMore) {
-      await user.click(firstMore);
-    }
-    expect(screen.getByRole('menu')).toBeInTheDocument();
+    await user.click(firstMore);
+    expect(screen.getByRole('menu', { name: 'More actions for RapidReady' })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Outside target' }));
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+
+    // Re-open and close via Tab key
+    await user.click(firstMore);
+    expect(screen.getByRole('menu', { name: 'More actions for RapidReady' })).toBeInTheDocument();
+    await user.tab();
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+
+    // Re-open and close when focus moves outside menu
+    await user.click(firstMore);
+    expect(screen.getByRole('menu', { name: 'More actions for RapidReady' })).toBeInTheDocument();
+    act(() => {
+      screen.getByRole('button', { name: 'Outside target' }).focus();
+    });
     expect(screen.queryByRole('menu')).not.toBeInTheDocument();
   });
 });

@@ -1,5 +1,5 @@
 import { AlertTriangle, X } from 'lucide-react';
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { Footer } from './components/Footer';
@@ -16,9 +16,11 @@ import type { AppStatus } from './types/apps';
 /** Root RapidSuite launcher shell. */
 export function App() {
   const { t } = useTranslation();
+  const [listenerError, setListenerError] = useState(false);
   const loadSettings = useSettingsStore((s) => s.loadSettings);
   const syncSystemTheme = useSettingsStore((s) => s.syncSystemTheme);
   const configCorrupted = useSettingsStore((s) => s.configCorrupted);
+  const configReadError = useSettingsStore((s) => s.configReadError);
   const settingsErrorCode = useSettingsStore((s) => s.errorCode);
   const dismissSettingsNotice = useSettingsStore((s) => s.dismissNotice);
 
@@ -47,19 +49,30 @@ export function App() {
     void detect();
     void loadSettings().finally(() => {
       // Call show() directly: on Wayland/WebKitGTK, requestAnimationFrame does not fire while hidden.
-      void showMainWindow();
+      void Promise.resolve(showMainWindow()).catch((error) => {
+        console.error('Failed to show main window:', error);
+      });
     });
-    void listenRunStateChanged((event) => {
-      if (active) {
-        applyRunStateEvent(event);
-      }
-    }).then((dispose) => {
-      if (active) {
-        unlisten = dispose;
-      } else {
-        dispose();
-      }
-    });
+    void Promise.resolve(
+      listenRunStateChanged((event) => {
+        if (active) {
+          applyRunStateEvent(event);
+        }
+      }),
+    )
+      .then((dispose) => {
+        if (active) {
+          unlisten = dispose;
+        } else {
+          dispose();
+        }
+      })
+      .catch((error) => {
+        console.error('Failed to subscribe to run-state events:', error);
+        if (active) {
+          setListenerError(true);
+        }
+      });
 
     const cleanupMedia = (() => {
       if (typeof window.matchMedia !== 'function') {
@@ -78,18 +91,21 @@ export function App() {
     };
   }, [applyRunStateEvent, detect, loadSettings, syncSystemTheme]);
 
-  const activeErrorCode = settingsErrorCode ?? appsErrorCode;
+  const activeErrorCode = settingsErrorCode ?? appsErrorCode ?? (listenerError ? 'unknown' : null);
   const noticeText = launchFailedAppName
     ? t('status.launchFailed', { name: launchFailedAppName })
-    : configCorrupted
-      ? t('status.configCorrupted')
-      : activeErrorCode === 'configWrite'
-        ? t('errors.configWrite')
-        : activeErrorCode
-          ? t('errors.unknown')
-          : null;
+    : configReadError
+      ? t('status.configReadError')
+      : configCorrupted
+        ? t('status.configCorrupted')
+        : activeErrorCode === 'configWrite'
+          ? t('errors.configWrite')
+          : activeErrorCode
+            ? t('errors.unknown')
+            : null;
 
   const dismissNotice = () => {
+    setListenerError(false);
     dismissSettingsNotice();
     dismissAppsError();
   };
@@ -110,55 +126,62 @@ export function App() {
 
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden rounded-xl border border-[var(--color-line)] bg-[var(--color-bg)] text-[var(--color-text)]">
-      <ResizeHandles />
-      <TitleBar />
+      <div
+        inert={Boolean(pathDialogApp)}
+        aria-hidden={pathDialogApp ? true : undefined}
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        <ResizeHandles />
+        <TitleBar />
 
-      {noticeText && (
-        <div
-          role="alert"
-          className="mx-6 mt-4 flex items-center justify-between gap-3 rounded-lg border border-[var(--color-border)] bg-[var(--color-tile)] px-3.5 py-2.5 text-xs text-[var(--color-warn-text)]"
-        >
-          <div className="flex items-center gap-2">
-            <AlertTriangle
-              className="h-4 w-4 shrink-0 text-[var(--color-warn)]"
-              aria-hidden="true"
-            />
-            <span>{noticeText}</span>
-          </div>
-          <button
-            type="button"
-            onClick={dismissNotice}
-            aria-label={t('window.close')}
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--color-muted)] hover:bg-[var(--color-hover)] hover:text-[var(--color-text)]"
+        {noticeText && (
+          <div
+            role="alert"
+            className="mx-6 mt-4 flex items-center justify-between gap-3 rounded-lg border border-[var(--color-border)] bg-[var(--color-tile)] px-3.5 py-2.5 text-xs text-[var(--color-warn-text)]"
           >
-            <X className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-        </div>
-      )}
+            <div className="flex items-center gap-2">
+              <AlertTriangle
+                className="h-4 w-4 shrink-0 text-[var(--color-warn)]"
+                aria-hidden="true"
+              />
+              <span>{noticeText}</span>
+            </div>
+            <button
+              type="button"
+              onClick={dismissNotice}
+              aria-label={t('window.close')}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--color-muted)] hover:bg-[var(--color-hover)] hover:text-[var(--color-text)]"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
 
-      <main className="flex min-h-0 flex-1 flex-col overflow-y-auto px-7 pt-5 pb-4">
-        <WorkflowHeader
-          foundCount={foundCount}
-          totalCount={apps.length}
-          scanning={scanning}
-          onRescan={() => void detect()}
-        />
-        <WorkflowList
-          apps={apps}
-          openMenu={openMenu}
-          onTileClick={handleTileClick}
-          onToggleMoreMenu={(id) => toggleMenu(id, 'more')}
-          onGet={(id) => void openGet(id)}
-          onSetPath={openPathDialog}
-          onResetPath={(id) => void resetAppPath(id)}
-          onCloseMenu={closeMenu}
-        />
-      </main>
+        <main className="flex min-h-0 flex-1 flex-col overflow-y-auto px-7 pt-5 pb-4">
+          <WorkflowHeader
+            foundCount={foundCount}
+            totalCount={apps.length}
+            scanning={scanning}
+            onRescan={() => void detect()}
+          />
+          <WorkflowList
+            apps={apps}
+            openMenu={openMenu}
+            onTileClick={handleTileClick}
+            onToggleMoreMenu={(id) => toggleMenu(id, 'more')}
+            onGet={(id) => void openGet(id)}
+            onSetPath={openPathDialog}
+            onResetPath={(id) => void resetAppPath(id)}
+            onCloseMenu={closeMenu}
+          />
+        </main>
 
-      <Footer />
+        <Footer />
+      </div>
 
       {pathDialogApp && (
         <PathDialog
+          key={pathDialogApp.id}
           app={pathDialogApp}
           onApply={saveAppPath}
           onReset={resetAppPath}

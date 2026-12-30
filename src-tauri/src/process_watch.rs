@@ -44,14 +44,16 @@ pub struct WatchTarget {
     pub app: &'static AppDef,
     pub stored_path: String,
     pub resolved_exe: Option<PathBuf>,
+    pub flatpak_id: Option<String>,
     pub is_sandboxed: bool,
+    pub spawned_pid: Option<u32>,
 }
 
 impl WatchTarget {
     /// Builds a `WatchTarget` from an app definition and its detected/manual stored path.
     pub fn new(app: &'static AppDef, stored_path: String) -> Self {
-        let is_flatpak =
-            is_flatpak_id(&stored_path) || stored_path.contains("/flatpak/exports/bin/");
+        let flatpak_id = extract_flatpak_id(&stored_path);
+        let is_flatpak = flatpak_id.is_some() || stored_path.contains("/flatpak/exports/bin/");
         let is_appimage = Path::new(&stored_path)
             .extension()
             .and_then(|ext| ext.to_str())
@@ -78,9 +80,26 @@ impl WatchTarget {
             app,
             stored_path,
             resolved_exe,
+            flatpak_id,
             is_sandboxed: is_flatpak || is_appimage,
+            spawned_pid: None,
         }
     }
+}
+
+fn extract_flatpak_id(stored_path: &str) -> Option<String> {
+    if is_flatpak_id(stored_path) {
+        return Some(stored_path.to_owned());
+    }
+    if stored_path.contains("/flatpak/exports/bin/") {
+        let file_name = Path::new(stored_path)
+            .file_name()
+            .and_then(|name| name.to_str())?;
+        if is_flatpak_id(file_name) {
+            return Some(file_name.to_owned());
+        }
+    }
+    None
 }
 
 /// Pure transition outcome for one monitored app on a polling tick.
@@ -170,9 +189,23 @@ pub fn is_target_running(
 }
 
 fn process_matches_target(target: &WatchTarget, proc_info: &ProcessSnapshot) -> bool {
+    if let Some(expected_pid) = target.spawned_pid {
+        if proc_info.pid == expected_pid {
+            return true;
+        }
+    }
+
     if let (Some(ref target_exe), Some(ref proc_exe)) = (&target.resolved_exe, &proc_info.exe) {
         if paths_equal(target_exe, proc_exe) {
             return true;
+        }
+    }
+
+    if target.flatpak_id.is_some() && !is_flatpak_id(&target.stored_path) {
+        if let Some(ref proc_exe) = proc_info.exe {
+            if paths_equal(Path::new(&target.stored_path), proc_exe) {
+                return true;
+            }
         }
     }
 
@@ -190,16 +223,82 @@ fn process_matches_target(target: &WatchTarget, proc_info: &ProcessSnapshot) -> 
                 return true;
             }
         }
-        if proc_info
+        if let Some(ref flatpak_id) = target.flatpak_id {
+            if flatpak_cmd_matches(proc_info, flatpak_id) {
+                return true;
+            }
+        } else if proc_info
             .cmd
-            .iter()
-            .any(|arg| arg.contains(&target.stored_path))
+            .first()
+            .is_some_and(|arg| arg == &target.stored_path)
         {
             return true;
         }
     }
 
     false
+}
+
+fn flatpak_cmd_matches(proc_info: &ProcessSnapshot, flatpak_id: &str) -> bool {
+    if !is_flatpak_runtime_process(proc_info, flatpak_id) {
+        return false;
+    }
+
+    if proc_info
+        .cmd
+        .iter()
+        .any(|arg| arg.strip_prefix("--app-id=") == Some(flatpak_id))
+    {
+        return true;
+    }
+
+    let first_is_flatpak = proc_info
+        .cmd
+        .first()
+        .and_then(|arg| Path::new(arg).file_name())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "flatpak");
+
+    if first_is_flatpak {
+        let Some(run_idx) = proc_info.cmd.iter().position(|arg| arg == "run") else {
+            return false;
+        };
+        return proc_info.cmd[run_idx + 1..]
+            .iter()
+            .any(|arg| arg == flatpak_id);
+    }
+
+    proc_info.cmd.iter().any(|arg| arg == flatpak_id)
+}
+
+fn is_flatpak_runtime_process(proc_info: &ProcessSnapshot, flatpak_id: &str) -> bool {
+    let matches_runtime_name = |name: &str| {
+        matches!(
+            name,
+            "flatpak" | "bwrap" | "xdg-dbus-proxy" | "flatpak-session-helper" | "flatpak-portal"
+        ) || name == flatpak_id
+    };
+
+    if matches_runtime_name(&proc_info.name) {
+        return true;
+    }
+
+    if proc_info
+        .exe
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(matches_runtime_name)
+    {
+        return true;
+    }
+
+    proc_info
+        .cmd
+        .first()
+        .and_then(|arg| Path::new(arg).file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(matches_runtime_name)
 }
 
 fn paths_equal(a: &Path, b: &Path) -> bool {
@@ -219,16 +318,34 @@ struct TrackedEntry {
     target: Option<WatchTarget>,
     state: RunState,
     launching_since: Option<Instant>,
+    generation: u64,
+    last_status: Option<AppStatus>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct WatcherInner {
     entries: HashMap<AppId, TrackedEntry>,
     window_minimized: bool,
     stopped: bool,
+    healthy: bool,
+}
+
+impl Default for WatcherInner {
+    fn default() -> Self {
+        Self::new(true)
+    }
 }
 
 impl WatcherInner {
+    fn new(healthy: bool) -> Self {
+        Self {
+            entries: HashMap::new(),
+            window_minimized: false,
+            stopped: false,
+            healthy,
+        }
+    }
+
     fn should_sleep_indefinitely(&self) -> bool {
         let has_targets = self.entries.values().any(|entry| entry.target.is_some());
         let any_launching = self
@@ -238,20 +355,71 @@ impl WatcherInner {
         !has_targets || (self.window_minimized && !any_launching)
     }
 
+    fn snapshot_generations(&self) -> HashMap<AppId, u64> {
+        self.entries
+            .iter()
+            .map(|(&id, entry)| (id, entry.generation))
+            .collect()
+    }
+
+    fn advance_generation(&mut self, id: AppId) -> u64 {
+        let entry = self.entries.entry(id).or_default();
+        entry.generation = entry.generation.saturating_add(1);
+        entry.generation
+    }
+
     fn update_single(&mut self, mut status: AppStatus) -> AppStatus {
         let entry = self.entries.entry(status.id).or_default();
         if status.installed {
             if let Some(ref path) = status.path {
-                entry.target = Some(WatchTarget::new(status.id.definition(), path.clone()));
+                let path_changed = entry
+                    .target
+                    .as_ref()
+                    .is_some_and(|existing| existing.stored_path != *path);
+                if path_changed {
+                    entry.state = RunState::Idle;
+                    entry.launching_since = None;
+                    entry.target = Some(WatchTarget::new(status.id.definition(), path.clone()));
+                } else if entry.target.is_none() {
+                    entry.target = Some(WatchTarget::new(status.id.definition(), path.clone()));
+                }
+                status.run_state = entry.state;
+            } else {
+                entry.target = None;
+                entry.state = RunState::Idle;
+                entry.launching_since = None;
+                status.run_state = RunState::Idle;
             }
-            status.run_state = entry.state;
         } else {
             entry.target = None;
             entry.state = RunState::Idle;
             entry.launching_since = None;
             status.run_state = RunState::Idle;
         }
+        entry.last_status = Some(status.clone());
         status
+    }
+
+    fn update_single_if_current(
+        &mut self,
+        mut status: AppStatus,
+        expected_generation: u64,
+    ) -> AppStatus {
+        let current_generation = self
+            .entries
+            .get(&status.id)
+            .map_or(0, |entry| entry.generation);
+        if expected_generation < current_generation {
+            if let Some(entry) = self.entries.get(&status.id) {
+                if let Some(mut newer) = entry.last_status.clone() {
+                    newer.run_state = entry.state;
+                    return newer;
+                }
+                status.run_state = entry.state;
+            }
+            return status;
+        }
+        self.update_single(status)
     }
 
     fn sync_all(&mut self, statuses: Vec<AppStatus>) -> Vec<AppStatus> {
@@ -261,15 +429,45 @@ impl WatcherInner {
             .collect()
     }
 
+    fn sync_all_if_current(
+        &mut self,
+        statuses: Vec<AppStatus>,
+        snapshot_generations: &HashMap<AppId, u64>,
+    ) -> Vec<AppStatus> {
+        statuses
+            .into_iter()
+            .map(|status| {
+                let expected = snapshot_generations.get(&status.id).copied().unwrap_or(0);
+                self.update_single_if_current(status, expected)
+            })
+            .collect()
+    }
+
     fn mark_launching(
         &mut self,
         id: AppId,
         stored_path: String,
         now: Instant,
     ) -> Option<RunStateChangedEvent> {
+        if !self.healthy {
+            return None;
+        }
         let entry = self.entries.entry(id).or_default();
-        entry.target = Some(WatchTarget::new(id.definition(), stored_path));
+        let path_changed = entry
+            .target
+            .as_ref()
+            .is_some_and(|existing| existing.stored_path != stored_path);
+        if path_changed || entry.target.is_none() {
+            if path_changed {
+                entry.state = RunState::Idle;
+                entry.launching_since = None;
+            }
+            entry.target = Some(WatchTarget::new(id.definition(), stored_path));
+        }
         if entry.state == RunState::Idle {
+            if let Some(ref mut target) = entry.target {
+                target.spawned_pid = None;
+            }
             entry.state = RunState::Launching;
             entry.launching_since = Some(now);
             return Some(RunStateChangedEvent {
@@ -279,6 +477,40 @@ impl WatcherInner {
             });
         }
         None
+    }
+
+    fn record_spawned_pid(&mut self, id: AppId, expected_path: &str, pid: Option<u32>) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            if let Some(ref mut target) = entry.target {
+                if target.stored_path == expected_path && entry.state != RunState::Idle {
+                    target.spawned_pid = pid;
+                }
+            }
+        }
+    }
+
+    fn cancel_launching(&mut self, id: AppId, expected_path: &str) -> Option<RunStateChangedEvent> {
+        let entry = self.entries.get_mut(&id)?;
+        if entry.state != RunState::Launching {
+            return None;
+        }
+        if entry
+            .target
+            .as_ref()
+            .is_some_and(|target| target.stored_path != expected_path)
+        {
+            return None;
+        }
+        entry.state = RunState::Idle;
+        entry.launching_since = None;
+        if let Some(ref mut target) = entry.target {
+            target.spawned_pid = None;
+        }
+        Some(RunStateChangedEvent {
+            id,
+            run_state: RunState::Idle,
+            launch_failed: false,
+        })
     }
 
     fn apply_tick(
@@ -291,7 +523,7 @@ impl WatcherInner {
         let mut became_running = false;
 
         for (&id, entry) in &mut self.entries {
-            let Some(ref target) = entry.target else {
+            let Some(ref mut target) = entry.target else {
                 continue;
             };
             let running = is_target_running(target, own_pid, snapshots);
@@ -304,6 +536,9 @@ impl WatcherInner {
             );
             entry.state = transition.next_state;
             entry.launching_since = transition.next_launching_since;
+            if transition.next_state == RunState::Idle {
+                target.spawned_pid = None;
+            }
             if transition.changed {
                 events.push(RunStateChangedEvent {
                     id,
@@ -334,16 +569,68 @@ pub struct ProcessWatcher {
 
 impl ProcessWatcher {
     /// Starts the demand-driven watcher thread attached to `app_handle`.
+    ///
+    /// Initializes `sysinfo::System` synchronously before spawning the background loop so
+    /// initialization failures mark the watcher unhealthy instead of leaving launches stuck.
     pub fn start<F>(app_handle: AppHandle, should_minimize_after_launch: F) -> Self
     where
         F: Fn() -> bool + Send + Sync + 'static,
     {
-        let shared = Arc::new((Mutex::new(WatcherInner::default()), Condvar::new()));
-        let thread_shared = Arc::clone(&shared);
-        std::thread::spawn(move || {
-            run_watch_loop(thread_shared, app_handle, should_minimize_after_launch);
-        });
-        Self { shared }
+        match System::new() {
+            Ok(system) => {
+                let shared = Arc::new((Mutex::new(WatcherInner::new(true)), Condvar::new()));
+                let thread_shared = Arc::clone(&shared);
+                let spawn_res = std::thread::Builder::new()
+                    .name("process-watcher".to_owned())
+                    .spawn(move || {
+                        run_watch_loop(
+                            system,
+                            thread_shared,
+                            app_handle,
+                            should_minimize_after_launch,
+                        );
+                    });
+                if let Err(err) = spawn_res {
+                    log::error!("Failed to spawn process watcher thread: {err}");
+                    if let Ok(mut inner) = shared.0.lock() {
+                        inner.healthy = false;
+                    }
+                }
+                Self { shared }
+            }
+            Err(err) => {
+                log::error!("Failed to initialize sysinfo process watcher: {err}");
+                let shared = Arc::new((Mutex::new(WatcherInner::new(false)), Condvar::new()));
+                Self { shared }
+            }
+        }
+    }
+
+    /// Returns true if the background process watcher initialized and is active.
+    pub fn is_healthy(&self) -> bool {
+        self.shared
+            .0
+            .lock()
+            .map(|inner| inner.healthy)
+            .unwrap_or(false)
+    }
+
+    /// Snapshots current per-app generation counters before starting an async detection pass.
+    pub fn snapshot_generations(&self) -> HashMap<AppId, u64> {
+        self.shared
+            .0
+            .lock()
+            .map(|inner| inner.snapshot_generations())
+            .unwrap_or_default()
+    }
+
+    /// Advances the generation counter for `id` when its configured path changes.
+    pub fn advance_generation(&self, id: AppId) -> u64 {
+        self.shared
+            .0
+            .lock()
+            .map(|mut inner| inner.advance_generation(id))
+            .unwrap_or(0)
     }
 
     /// Synchronizes watched targets with a fresh detection pass and injects live `RunState`.
@@ -353,6 +640,21 @@ impl ProcessWatcher {
             return statuses;
         };
         let updated = inner.sync_all(statuses);
+        cvar.notify_all();
+        updated
+    }
+
+    /// Synchronizes watched targets only for apps whose generation has not advanced since `snapshot_generations`.
+    pub fn sync_targets_if_current(
+        &self,
+        statuses: Vec<AppStatus>,
+        snapshot_generations: &HashMap<AppId, u64>,
+    ) -> Vec<AppStatus> {
+        let (lock, cvar) = &*self.shared;
+        let Ok(mut inner) = lock.lock() else {
+            return statuses;
+        };
+        let updated = inner.sync_all_if_current(statuses, snapshot_generations);
         cvar.notify_all();
         updated
     }
@@ -368,12 +670,56 @@ impl ProcessWatcher {
         updated
     }
 
-    /// Marks an app as `launching` (unless already `running`), wakes polling, and emits an event.
-    pub fn mark_launching(&self, app_handle: &AppHandle, id: AppId, stored_path: String) {
+    /// Updates the watched target for a single app only if `expected_generation` is still current.
+    pub fn update_target_if_current(
+        &self,
+        status: AppStatus,
+        expected_generation: u64,
+    ) -> AppStatus {
+        let (lock, cvar) = &*self.shared;
+        let Ok(mut inner) = lock.lock() else {
+            return status;
+        };
+        let updated = inner.update_single_if_current(status, expected_generation);
+        cvar.notify_all();
+        updated
+    }
+
+    /// Marks an app as `launching` (unless already `running` or watcher unhealthy), wakes polling,
+    /// and emits an event. Returns `true` if this call transitioned the app into `launching`.
+    pub fn mark_launching(&self, app_handle: &AppHandle, id: AppId, stored_path: String) -> bool {
         let (lock, cvar) = &*self.shared;
         let emit_event = lock.lock().ok().and_then(|mut inner| {
             let ev = inner.mark_launching(id, stored_path, Instant::now());
+            if ev.is_some() {
+                cvar.notify_all();
+            }
+            ev
+        });
+        if let Some(payload) = emit_event {
+            let _ = app_handle.emit(RUN_STATE_EVENT, payload);
+            return true;
+        }
+        false
+    }
+
+    /// Associates a direct-spawned child PID with the watched target and wakes polling.
+    pub fn record_spawned_pid(&self, id: AppId, expected_path: &str, pid: Option<u32>) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut inner) = lock.lock() {
+            inner.record_spawned_pid(id, expected_path, pid);
             cvar.notify_all();
+        }
+    }
+
+    /// Rolls back a `launching` state to `idle` if spawning failed and emits the reset event.
+    pub fn cancel_launching(&self, app_handle: &AppHandle, id: AppId, expected_path: &str) {
+        let (lock, cvar) = &*self.shared;
+        let emit_event = lock.lock().ok().and_then(|mut inner| {
+            let ev = inner.cancel_launching(id, expected_path);
+            if ev.is_some() {
+                cvar.notify_all();
+            }
             ev
         });
         if let Some(payload) = emit_event {
@@ -393,19 +739,13 @@ impl ProcessWatcher {
 }
 
 fn run_watch_loop<F>(
+    mut system: System,
     shared: Arc<(Mutex<WatcherInner>, Condvar)>,
     app_handle: AppHandle,
     should_minimize_after_launch: F,
 ) where
     F: Fn() -> bool + Send + Sync + 'static,
 {
-    let mut system = match System::new() {
-        Ok(sys) => sys,
-        Err(err) => {
-            log::error!("Failed to initialize sysinfo process watcher: {err}");
-            return;
-        }
-    };
     let own_pid = std::process::id();
 
     loop {
@@ -440,10 +780,16 @@ fn run_watch_loop<F>(
 
         if trigger_minimize && should_minimize_after_launch() {
             if let Some(main_window) = app_handle.get_webview_window("main") {
-                let _ = main_window.minimize();
-            }
-            if let Ok(mut guard) = shared.0.lock() {
-                guard.set_minimized(true);
+                match main_window.minimize() {
+                    Ok(()) => {
+                        if let Ok(mut guard) = shared.0.lock() {
+                            guard.set_minimized(true);
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("Failed to minimize main window after launch: {err}");
+                    }
+                }
             }
         }
 
@@ -652,5 +998,221 @@ mod tests {
         let snaps = collect_process_snapshots(&mut system);
         assert!(!snaps.is_empty());
         assert!(snaps.iter().any(|p| p.pid == std::process::id()));
+    }
+
+    #[test]
+    fn generation_tracking_prevents_stale_detection_from_overwriting_newer_path() {
+        let mut inner = WatcherInner::default();
+
+        // detect_apps snapshots generations (all 0) before spawning blocking detection
+        let snapshot_gens = inner.snapshot_generations();
+
+        // While detect_apps is in flight, set_app_path updates Raw to a newer path
+        let newer_gen = inner.advance_generation(AppId::Raw);
+        assert_eq!(newer_gen, 1);
+        let newer_status = sample_status(AppId::Raw, Some("/opt/new/RapidRAW"));
+        let applied = inner.update_single_if_current(newer_status.clone(), newer_gen);
+        assert_eq!(applied.path.as_deref(), Some("/opt/new/RapidRAW"));
+
+        // Stale detect_apps finishes later with the old path for Raw and fresh path for Ready
+        let stale_results = vec![
+            sample_status(AppId::Ready, Some("/usr/bin/RapidReady")),
+            sample_status(AppId::Raw, Some("/usr/bin/old-RapidRAW")),
+        ];
+        let synced = inner.sync_all_if_current(stale_results, &snapshot_gens);
+
+        // Ready (unchanged generation) is updated, while Raw keeps its newer path
+        assert_eq!(synced[0].path.as_deref(), Some("/usr/bin/RapidReady"));
+        assert_eq!(synced[1].path.as_deref(), Some("/opt/new/RapidRAW"));
+        assert_eq!(
+            inner
+                .entries
+                .get(&AppId::Raw)
+                .and_then(|e| e.target.as_ref())
+                .map(|t| t.stored_path.as_str()),
+            Some("/opt/new/RapidRAW")
+        );
+
+        // An even older update_single_if_current also does not overwrite the newer target
+        let stale_single = inner
+            .update_single_if_current(sample_status(AppId::Raw, Some("/usr/bin/even-older")), 0);
+        assert_eq!(stale_single.path.as_deref(), Some("/opt/new/RapidRAW"));
+    }
+
+    #[test]
+    fn changing_target_path_resets_stale_running_and_launching_state() {
+        let mut inner = WatcherInner::default();
+        let t0 = Instant::now();
+        inner.update_single(sample_status(AppId::Raw, Some("/usr/bin/RapidRAW")));
+        inner.mark_launching(AppId::Raw, "/usr/bin/RapidRAW".to_owned(), t0);
+
+        let running_snaps = vec![ProcessSnapshot {
+            pid: 55,
+            name: "RapidRAW".to_owned(),
+            exe: Some(PathBuf::from("/usr/bin/RapidRAW")),
+            cmd: vec!["/usr/bin/RapidRAW".to_owned()],
+        }];
+        let (events, _) = inner.apply_tick(999, &running_snaps, t0 + Duration::from_secs(1));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].run_state, RunState::Running);
+
+        // Re-detecting the SAME path keeps Running state
+        let same_path = inner.update_single(sample_status(AppId::Raw, Some("/usr/bin/RapidRAW")));
+        assert_eq!(same_path.run_state, RunState::Running);
+
+        // Changing to a DIFFERENT path resets state to Idle
+        let changed = inner.update_single(sample_status(AppId::Raw, Some("/opt/alt/RapidRAW")));
+        assert_eq!(changed.run_state, RunState::Idle);
+    }
+
+    #[test]
+    fn launch_rollback_and_spawned_pid_matching_work_cleanly() {
+        let mut inner = WatcherInner::default();
+        let t0 = Instant::now();
+
+        // Mark launching before spawn, then roll back when spawn fails
+        let launch_ev = inner.mark_launching(AppId::Raw, "/usr/bin/RapidRAW".to_owned(), t0);
+        assert_eq!(
+            launch_ev,
+            Some(RunStateChangedEvent {
+                id: AppId::Raw,
+                run_state: RunState::Launching,
+                launch_failed: false,
+            })
+        );
+        let cancel_ev = inner.cancel_launching(AppId::Raw, "/usr/bin/RapidRAW");
+        assert_eq!(
+            cancel_ev,
+            Some(RunStateChangedEvent {
+                id: AppId::Raw,
+                run_state: RunState::Idle,
+                launch_failed: false,
+            })
+        );
+        assert_eq!(inner.entries[&AppId::Raw].state, RunState::Idle);
+
+        // Second launch succeeds with direct child PID -> matches by exact PID even without exe path
+        inner.mark_launching(AppId::Raw, "/usr/bin/RapidRAW".to_owned(), t0);
+        inner.record_spawned_pid(AppId::Raw, "/usr/bin/RapidRAW", Some(4242));
+
+        let pid_only_snap = vec![ProcessSnapshot {
+            pid: 4242,
+            name: "other-wrapper-name".to_owned(),
+            exe: None,
+            cmd: vec![],
+        }];
+        let (events, became_running) =
+            inner.apply_tick(999, &pid_only_snap, t0 + Duration::from_secs(1));
+        assert!(became_running);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].run_state, RunState::Running);
+
+        // Once exited, spawned_pid is cleared so PID reuse does not false-match
+        let (exit_events, _) = inner.apply_tick(999, &[], t0 + Duration::from_secs(5));
+        assert_eq!(exit_events.len(), 1);
+        assert_eq!(exit_events[0].run_state, RunState::Idle);
+        assert_eq!(
+            inner.entries[&AppId::Raw]
+                .target
+                .as_ref()
+                .and_then(|t| t.spawned_pid),
+            None
+        );
+        let (reuse_events, _) = inner.apply_tick(999, &pid_only_snap, t0 + Duration::from_secs(6));
+        assert!(reuse_events.is_empty());
+    }
+
+    #[test]
+    fn unhealthy_watcher_does_not_enter_launching_state() {
+        let mut inner = WatcherInner::new(false);
+        let ev = inner.mark_launching(AppId::Raw, "/usr/bin/RapidRAW".to_owned(), Instant::now());
+        assert_eq!(ev, None);
+        assert!(!inner.entries.contains_key(&AppId::Raw));
+    }
+
+    #[test]
+    fn flatpak_matching_requires_exact_argument_and_rejects_substring_false_positives() {
+        let raw = find_app(AppId::Raw);
+        let fp_target = WatchTarget::new(raw, "io.github.CyberTimon.RapidRAW".to_owned());
+        let export_target = WatchTarget::new(
+            raw,
+            "/var/lib/flatpak/exports/bin/io.github.CyberTimon.RapidRAW".to_owned(),
+        );
+
+        // Exact flatpak run argument matches both ID and export targets
+        let flatpak_run = vec![ProcessSnapshot {
+            pid: 201,
+            name: "flatpak".to_owned(),
+            exe: Some(PathBuf::from("/usr/bin/flatpak")),
+            cmd: vec![
+                "/usr/bin/flatpak".to_owned(),
+                "run".to_owned(),
+                "io.github.CyberTimon.RapidRAW".to_owned(),
+            ],
+        }];
+        assert!(is_target_running(&fp_target, 999, &flatpak_run));
+        assert!(is_target_running(&export_target, 999, &flatpak_run));
+
+        // Exact --app-id= argument on bwrap matches
+        let bwrap_app_id = vec![ProcessSnapshot {
+            pid: 202,
+            name: "bwrap".to_owned(),
+            exe: Some(PathBuf::from("/usr/bin/bwrap")),
+            cmd: vec![
+                "bwrap".to_owned(),
+                "--app-id=io.github.CyberTimon.RapidRAW".to_owned(),
+            ],
+        }];
+        assert!(is_target_running(&fp_target, 999, &bwrap_app_id));
+
+        // Export binary exe path matches
+        let export_exe = vec![ProcessSnapshot {
+            pid: 203,
+            name: "sh".to_owned(),
+            exe: Some(PathBuf::from(
+                "/var/lib/flatpak/exports/bin/io.github.CyberTimon.RapidRAW",
+            )),
+            cmd: vec![],
+        }];
+        assert!(is_target_running(&export_target, 999, &export_exe));
+
+        // Unrelated grep with the Flatpak ID as argument must NOT match
+        let grep_proc = vec![ProcessSnapshot {
+            pid: 204,
+            name: "grep".to_owned(),
+            exe: Some(PathBuf::from("/usr/bin/grep")),
+            cmd: vec![
+                "grep".to_owned(),
+                "io.github.CyberTimon.RapidRAW".to_owned(),
+            ],
+        }];
+        assert!(!is_target_running(&fp_target, 999, &grep_proc));
+        assert!(!is_target_running(&export_target, 999, &grep_proc));
+
+        // Substring suffix like RapidRAW2 must NOT match
+        let suffix_proc = vec![ProcessSnapshot {
+            pid: 205,
+            name: "flatpak".to_owned(),
+            exe: Some(PathBuf::from("/usr/bin/flatpak")),
+            cmd: vec![
+                "flatpak".to_owned(),
+                "run".to_owned(),
+                "io.github.CyberTimon.RapidRAW2".to_owned(),
+            ],
+        }];
+        assert!(!is_target_running(&fp_target, 999, &suffix_proc));
+
+        // `flatpak info <id>` (used by detection) must NOT count as running
+        let info_proc = vec![ProcessSnapshot {
+            pid: 206,
+            name: "flatpak".to_owned(),
+            exe: Some(PathBuf::from("/usr/bin/flatpak")),
+            cmd: vec![
+                "flatpak".to_owned(),
+                "info".to_owned(),
+                "io.github.CyberTimon.RapidRAW".to_owned(),
+            ],
+        }];
+        assert!(!is_target_running(&fp_target, 999, &info_proc));
     }
 }

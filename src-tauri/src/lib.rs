@@ -26,7 +26,7 @@ const WINDOW_SHOW_FALLBACK_DELAY: Duration = Duration::from_millis(600);
 
 /// Configures and launches the RapidSuite Tauri application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
+pub fn run() -> Result<(), tauri::Error> {
     let log_level = if cfg!(debug_assertions) {
         LevelFilter::Debug
     } else {
@@ -64,6 +64,8 @@ pub fn run() {
                 config_dir,
                 shared_config,
                 loaded.corrupted,
+                loaded.read_error,
+                loaded.backup_failed,
                 watcher,
             ));
 
@@ -104,5 +106,8 @@ pub fn run() {
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
         log::error!("Error while running RapidSuite: {err}");
+        return Err(err);
     }
+
+    Ok(())
 }

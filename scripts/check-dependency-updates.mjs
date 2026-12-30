@@ -7,7 +7,7 @@
 //
 // - Zero external dependencies, Node >= 22 (built-in fetch).
 // - Splits available updates into:
-//     * eligible:    published at least N days ago (safe to update now)
+//     * eligible:    published at least N days ago (or covered by an active security exception)
 //     * in-cooldown: newer version exists, but younger than N days (wait)
 // - Also flags entries in security/cooldown-exceptions.json that have aged past
 //   the cooldown or are expired and ready to be removed.
@@ -17,17 +17,23 @@
 //   1 = eligible updates found (only with --fail-on-updates)
 //   2 = usage, config, or network error
 
-import { existsSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import process from 'node:process';
+import { fileURLToPath } from 'node:url';
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
 
 const DEFAULTS = Object.freeze({
   days: 14,
-  packageJson: 'package.json',
-  npmLock: 'package-lock.json',
-  cargoToml: 'src-tauri/Cargo.toml',
-  cargoLock: 'src-tauri/Cargo.lock',
-  exceptions: 'security/cooldown-exceptions.json',
+  packageJson: path.join(REPO_ROOT, 'package.json'),
+  npmLock: path.join(REPO_ROOT, 'package-lock.json'),
+  cargoToml: path.join(REPO_ROOT, 'src-tauri', 'Cargo.toml'),
+  cargoLock: path.join(REPO_ROOT, 'src-tauri', 'Cargo.lock'),
+  exceptions: path.join(REPO_ROOT, 'security', 'cooldown-exceptions.json'),
   concurrency: 8,
 });
 
@@ -36,6 +42,7 @@ const NPM_REGISTRY = 'https://registry.npmjs.org/';
 const CRATES_INDEX = 'https://index.crates.io/';
 const CRATES_API = 'https://crates.io/api/v1/crates/';
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_COOLDOWN_DAYS = 3650;
 const MAX_ATTEMPTS = 3;
 const CRATES_API_INTERVAL_MS = 1100;
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
@@ -45,7 +52,12 @@ const HELP = `Usage: node scripts/check-dependency-updates.mjs [options]
 Checks direct npm and Cargo dependencies for available updates under the cooldown policy.
 
 Options:
-  --days <n>            Minimum age in days (default: exceptions file or ${DEFAULTS.days})
+  --days <n>            Minimum age in days (0-${MAX_COOLDOWN_DAYS}, default: exceptions file or ${DEFAULTS.days})
+  --package-json <path> npm package.json path (default: repo package.json)
+  --npm-lock <path>     npm lockfile path (default: repo package-lock.json)
+  --cargo-toml <path>   Cargo.toml path (default: repo src-tauri/Cargo.toml)
+  --cargo-lock <path>   Cargo.lock path (default: repo src-tauri/Cargo.lock)
+  --exceptions <path>   Exceptions file path (default: repo security/cooldown-exceptions.json)
   --no-npm              Skip npm dependencies
   --no-cargo            Skip Cargo dependencies
   --include-prerelease  Include prerelease versions (alpha, beta, rc)
@@ -58,9 +70,14 @@ Exit codes: 0 ok, 1 eligible updates (--fail-on-updates), 2 usage/config/network
 
 class UsageError extends Error {}
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const opts = {
     days: null,
+    packageJson: DEFAULTS.packageJson,
+    npmLock: DEFAULTS.npmLock,
+    cargoToml: DEFAULTS.cargoToml,
+    cargoLock: DEFAULTS.cargoLock,
+    exceptions: DEFAULTS.exceptions,
     npm: true,
     cargo: true,
     includePrerelease: false,
@@ -80,7 +97,27 @@ function parseArgs(argv) {
     const arg = argv[i];
     switch (arg) {
       case '--days':
-        opts.days = parseNonNegativeInt(takeValue(i, arg), arg);
+        opts.days = parseIntInRange(takeValue(i, arg), arg, 0, MAX_COOLDOWN_DAYS);
+        i += 1;
+        break;
+      case '--package-json':
+        opts.packageJson = takeValue(i, arg);
+        i += 1;
+        break;
+      case '--npm-lock':
+        opts.npmLock = takeValue(i, arg);
+        i += 1;
+        break;
+      case '--cargo-toml':
+        opts.cargoToml = takeValue(i, arg);
+        i += 1;
+        break;
+      case '--cargo-lock':
+        opts.cargoLock = takeValue(i, arg);
+        i += 1;
+        break;
+      case '--exceptions':
+        opts.exceptions = takeValue(i, arg);
         i += 1;
         break;
       case '--no-npm':
@@ -96,7 +133,7 @@ function parseArgs(argv) {
         opts.failOnUpdates = true;
         break;
       case '--concurrency':
-        opts.concurrency = Math.max(1, parseNonNegativeInt(takeValue(i, arg), arg));
+        opts.concurrency = parseIntInRange(takeValue(i, arg), arg, 1, Number.MAX_SAFE_INTEGER);
         i += 1;
         break;
       case '--json':
@@ -113,10 +150,14 @@ function parseArgs(argv) {
   return opts;
 }
 
-function parseNonNegativeInt(value, flag) {
-  const n = Number(value);
-  if (!Number.isInteger(n) || n < 0) {
-    throw new UsageError(`${flag} must be a non-negative integer`);
+function parseIntInRange(value, flag, min, max) {
+  const trimmed = String(value).trim();
+  const n = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+  if (!Number.isInteger(n) || n < min || n > max) {
+    const range = max === Number.MAX_SAFE_INTEGER
+      ? `an integer >= ${min}`
+      : `an integer between ${min} and ${max}`;
+    throw new UsageError(`${flag} must be ${range}`);
   }
   return n;
 }
@@ -171,6 +212,106 @@ export function bumpKind(fromVersion, toVersion) {
   if (to.minor > from.minor) return 'minor';
   if (to.patch > from.patch) return 'patch';
   return 'prerelease';
+}
+
+function parseCargoComparator(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed === '*' || trimmed === 'x' || trimmed === 'X') {
+    return { op: '*' };
+  }
+  const match = /^(>=|<=|>|<|=|~|\^)?\s*(\d+)(?:\.(\d+|[*xX]))?(?:\.(\d+|[*xX]))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(
+    trimmed,
+  );
+  if (!match) return null;
+  const op = match[1] ?? '^';
+  const major = Number(match[2]);
+  const minor = match[3] === undefined || /^[*xX]$/.test(match[3]) ? null : Number(match[3]);
+  const patch = match[4] === undefined || /^[*xX]$/.test(match[4]) ? null : Number(match[4]);
+  const prerelease = match[5] ?? null;
+  const isWildcard =
+    (match[3] !== undefined && minor === null) || (match[4] !== undefined && patch === null);
+  return { op: isWildcard && !match[1] ? '=' : op, major, minor, patch, prerelease };
+}
+
+function matchesCargoComparator(ver, comp) {
+  if (comp.op === '*') return ver.prerelease.length === 0;
+
+  // Cargo/semver does not match prerelease versions unless the comparator itself specifies one
+  // on the same major.minor.patch tuple.
+  if (ver.prerelease.length > 0) {
+    if (!comp.prerelease) return false;
+    if (
+      ver.major !== comp.major ||
+      ver.minor !== (comp.minor ?? 0) ||
+      ver.patch !== (comp.patch ?? 0)
+    ) {
+      return false;
+    }
+  }
+
+  const lower = {
+    major: comp.major,
+    minor: comp.minor ?? 0,
+    patch: comp.patch ?? 0,
+    prerelease: comp.prerelease ? comp.prerelease.split('.') : [],
+  };
+
+  switch (comp.op) {
+    case '=':
+      if (comp.minor === null) return ver.major === comp.major;
+      if (comp.patch === null) return ver.major === comp.major && ver.minor === comp.minor;
+      return compareSemver(ver, lower) === 0;
+    case '>':
+      if (comp.minor === null) return ver.major > comp.major;
+      if (comp.patch === null) {
+        return ver.major > comp.major || (ver.major === comp.major && ver.minor > comp.minor);
+      }
+      return compareSemver(ver, lower) > 0;
+    case '>=':
+      return compareSemver(ver, lower) >= 0;
+    case '<':
+      return compareSemver(ver, lower) < 0;
+    case '<=':
+      if (comp.minor === null) return ver.major <= comp.major;
+      if (comp.patch === null) {
+        return ver.major < comp.major || (ver.major === comp.major && ver.minor <= comp.minor);
+      }
+      return compareSemver(ver, lower) <= 0;
+    case '~': {
+      if (compareSemver(ver, lower) < 0) return false;
+      const upper = comp.minor === null
+        ? { major: comp.major + 1, minor: 0, patch: 0, prerelease: [] }
+        : { major: comp.major, minor: comp.minor + 1, patch: 0, prerelease: [] };
+      return compareSemver(ver, upper) < 0;
+    }
+    case '^': {
+      if (compareSemver(ver, lower) < 0) return false;
+      let upper;
+      if (comp.major > 0 || comp.minor === null) {
+        upper = { major: comp.major + 1, minor: 0, patch: 0, prerelease: [] };
+      } else if (comp.minor > 0 || comp.patch === null) {
+        upper = { major: 0, minor: comp.minor + 1, patch: 0, prerelease: [] };
+      } else {
+        upper = { major: 0, minor: 0, patch: comp.patch + 1, prerelease: [] };
+      }
+      return compareSemver(ver, upper) < 0;
+    }
+    default:
+      return false;
+  }
+}
+
+export function matchesCargoReq(version, req) {
+  const ver = parseSemver(version);
+  if (!ver || typeof req !== 'string' || req.trim() === '') return false;
+  const parts = req.split(',').map((p) => p.trim()).filter(Boolean);
+  if (parts.length === 0) return false;
+  for (const part of parts) {
+    const comp = parseCargoComparator(part);
+    if (!comp || !matchesCargoComparator(ver, comp)) return false;
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------- manifest parsing
@@ -254,8 +395,9 @@ export function parseCargoDirectDeps(cargoTomlText, cargoLockText) {
     seen.add(`${currentSection}:${pkgName}`);
 
     const candidates = (lockedVersions.get(pkgName) ?? []).filter((v) => parseSemver(v));
-    candidates.sort((a, b) => compareSemver(b, a));
-    const current = candidates[0] ?? normalizeCargoSpecToSemver(spec);
+    const matching = candidates.filter((v) => matchesCargoReq(v, spec));
+    matching.sort((a, b) => compareSemver(b, a));
+    const current = matching[0] ?? normalizeCargoSpecToSemver(spec);
     if (!current || !parseSemver(current)) continue;
 
     deps.push({ ecosystem: 'cargo', section: currentSection, name: pkgName, current, spec });
@@ -263,8 +405,90 @@ export function parseCargoDirectDeps(cargoTomlText, cargoLockText) {
   return deps;
 }
 
+export function parseCargoMetadata(metadataText) {
+  const data = JSON.parse(metadataText);
+  const rootIds = data.resolve?.root ? [data.resolve.root] : (data.workspace_members ?? []);
+  const pkgById = new Map((data.packages ?? []).map((p) => [p.id, p]));
+  const nodeById = new Map((data.resolve?.nodes ?? []).map((n) => [n.id, n]));
+  const deps = [];
+  const seen = new Set();
+
+  for (const rootId of rootIds) {
+    const rootPkg = pkgById.get(rootId);
+    const rootNode = nodeById.get(rootId);
+    if (!rootPkg || !rootNode) continue;
+
+    const declaredDeps = rootPkg.dependencies ?? [];
+    for (const depNode of rootNode.deps ?? []) {
+      const pkg = pkgById.get(depNode.pkg);
+      if (!pkg || !pkg.source || !parseSemver(pkg.version)) continue;
+      if (!pkg.source.startsWith('registry+') && !pkg.source.startsWith('sparse+')) continue;
+
+      const depKinds = depNode.dep_kinds?.length ? depNode.dep_kinds : [{ kind: null, target: null }];
+      for (const dk of depKinds) {
+        const baseSection =
+          dk.kind === 'dev'
+            ? 'dev-dependencies'
+            : dk.kind === 'build'
+              ? 'build-dependencies'
+              : 'dependencies';
+        const section = dk.target ? `target.'${dk.target}'.${baseSection}` : baseSection;
+        const key = `${section}:${pkg.name}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+
+        const declared =
+          declaredDeps.find(
+            (d) =>
+              d.name === pkg.name &&
+              (d.kind ?? null) === (dk.kind ?? null) &&
+              (d.target ?? null) === (dk.target ?? null),
+          ) ?? declaredDeps.find((d) => d.name === pkg.name);
+
+        deps.push({
+          ecosystem: 'cargo',
+          section,
+          name: pkg.name,
+          current: pkg.version,
+          spec: declared?.req ?? pkg.version,
+        });
+      }
+    }
+  }
+  return deps;
+}
+
+export async function resolveCargoDirectDeps(cargoTomlPath, cargoLockPath) {
+  const defaultSiblingLock = path.join(path.dirname(path.resolve(cargoTomlPath)), 'Cargo.lock');
+  const usingSiblingLock = cargoLockPath && path.resolve(cargoLockPath) === defaultSiblingLock;
+
+  if (usingSiblingLock && existsSync(defaultSiblingLock)) {
+    try {
+      const stdout = execFileSync(
+        'cargo',
+        ['metadata', '--manifest-path', cargoTomlPath, '--locked', '--format-version', '1'],
+        {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          maxBuffer: 64 * 1024 * 1024,
+        },
+      );
+      return parseCargoMetadata(stdout);
+    } catch {
+      // Fall back to text parsing when cargo metadata is unavailable or fixture is minimal.
+    }
+  }
+
+  const tomlText = await readFile(cargoTomlPath, 'utf8');
+  const lockText = cargoLockPath && existsSync(cargoLockPath)
+    ? await readFile(cargoLockPath, 'utf8')
+    : null;
+  return parseCargoDirectDeps(tomlText, lockText);
+}
+
 function normalizeCargoSpecToSemver(spec) {
-  const cleaned = spec.replace(/^[~^=<> ]+/, '');
+  const firstPart = spec.split(',')[0].trim();
+  const cleaned = firstPart.replace(/^[~^=<> ]+/, '');
   const parts = cleaned.split('.');
   if (parts.length === 1 && /^\d+$/.test(parts[0])) return `${parts[0]}.0.0`;
   if (parts.length === 2 && /^\d+$/.test(parts[0]) && /^\d+$/.test(parts[1])) {
@@ -399,21 +623,53 @@ async function mapLimit(items, limit, fn) {
 
 // ---------------------------------------------------------------- classification
 
-export function evaluateUpdates(dep, releases, { minAgeDays, now, includePrerelease }) {
+function isActiveException(ex, now) {
+  if (!ex || typeof ex !== 'object') return false;
+  if (typeof ex.expiresAt === 'number') {
+    return !Number.isNaN(ex.expiresAt) && ex.expiresAt >= now;
+  }
+  if (typeof ex.expires === 'string') {
+    const expiresAt = Date.parse(`${ex.expires}T23:59:59Z`);
+    return !Number.isNaN(expiresAt) && expiresAt >= now;
+  }
+  if (typeof ex.expired === 'boolean') {
+    return !ex.expired;
+  }
+  return false;
+}
+
+export function evaluateUpdates(dep, releases, { minAgeDays, now, includePrerelease, exceptions = [] }) {
   const currentSem = parseSemver(dep.current);
   const allowPre = includePrerelease || (currentSem?.prerelease.length ?? 0) > 0;
+
+  const activeExceptionByVersion = new Map();
+  for (const ex of exceptions) {
+    if (
+      ex.ecosystem === dep.ecosystem &&
+      ex.name === dep.name &&
+      typeof ex.version === 'string' &&
+      isActiveException(ex, now)
+    ) {
+      activeExceptionByVersion.set(ex.version, ex);
+    }
+  }
 
   const newer = releases
     .filter((rel) => {
       const sem = parseSemver(rel.version);
       if (!sem) return false;
-      if (!allowPre && sem.prerelease.length > 0) return false;
+      if (!allowPre && sem.prerelease.length > 0 && !activeExceptionByVersion.has(rel.version)) {
+        return false;
+      }
       return compareSemver(sem, currentSem) > 0;
     })
     .sort((a, b) => compareSemver(b.version, a.version));
 
   const cutoffMs = now - minAgeDays * DAY_MS;
-  const eligible = newer.find((rel) => rel.publishedAt <= cutoffMs) ?? null;
+  const eligible =
+    newer.find((rel) => rel.publishedAt <= cutoffMs || activeExceptionByVersion.has(rel.version)) ??
+    null;
+  const matchedException = eligible ? (activeExceptionByVersion.get(eligible.version) ?? null) : null;
   const newest = newer[0] ?? null;
   const pending =
     newest && (!eligible || compareSemver(newest.version, eligible.version) > 0) ? newest : null;
@@ -426,6 +682,7 @@ export function evaluateUpdates(dep, releases, { minAgeDays, now, includePrerele
           bump: bumpKind(dep.current, eligible.version),
           published: formatDate(eligible.publishedAt),
           ageDays: Math.floor((now - eligible.publishedAt) / DAY_MS),
+          ...(matchedException ? { exceptionAdvisory: matchedException.advisory } : {}),
         }
       : null,
     pending: pending
@@ -440,10 +697,37 @@ export function evaluateUpdates(dep, releases, { minAgeDays, now, includePrerele
   };
 }
 
-async function checkExceptionsStatus(file, now) {
+export async function checkExceptionsStatus(file, now) {
   if (!existsSync(file)) return { minAgeDays: null, exceptions: [] };
-  const data = JSON.parse(await readFile(file, 'utf8'));
-  const minAgeDays = Number.isInteger(data.minAgeDays) ? data.minAgeDays : null;
+  let data;
+  try {
+    data = JSON.parse(await readFile(file, 'utf8'));
+  } catch (err) {
+    throw new Error(`${file}: invalid JSON (${err.message})`);
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error(`${file}: root JSON value must be an object`);
+  }
+
+  let minAgeDays = null;
+  if (data.minAgeDays !== undefined && data.minAgeDays !== null) {
+    if (
+      typeof data.minAgeDays !== 'number' ||
+      !Number.isInteger(data.minAgeDays) ||
+      data.minAgeDays < 0 ||
+      data.minAgeDays > MAX_COOLDOWN_DAYS
+    ) {
+      throw new Error(
+        `${file}: minAgeDays must be an integer between 0 and ${MAX_COOLDOWN_DAYS}`,
+      );
+    }
+    minAgeDays = data.minAgeDays;
+  }
+
+  if (data.exceptions !== undefined && !Array.isArray(data.exceptions)) {
+    throw new Error(`${file}: exceptions must be an array`);
+  }
+
   const items = (data.exceptions ?? []).map((ex) => {
     const expiresAt = Date.parse(`${ex.expires}T23:59:59Z`);
     const daysLeft = Number.isNaN(expiresAt) ? null : Math.ceil((expiresAt - now) / DAY_MS);
@@ -453,7 +737,8 @@ async function checkExceptionsStatus(file, now) {
       version: ex.version,
       advisory: ex.advisory,
       expires: ex.expires,
-      expired: daysLeft !== null && daysLeft <= 0,
+      expiresAt: Number.isNaN(expiresAt) ? null : expiresAt,
+      expired: Number.isNaN(expiresAt) || expiresAt < now,
       daysLeft,
     };
   });
@@ -466,10 +751,10 @@ function formatDate(ms) {
 
 // ---------------------------------------------------------------- main
 
-async function main() {
+export async function main(argv = process.argv.slice(2)) {
   let opts;
   try {
-    opts = parseArgs(process.argv.slice(2));
+    opts = parseArgs(argv);
   } catch (err) {
     console.error(err.message);
     console.error(HELP);
@@ -481,21 +766,24 @@ async function main() {
   }
 
   const now = Date.now();
-  const exInfo = await checkExceptionsStatus(DEFAULTS.exceptions, now);
+  const exInfo = await checkExceptionsStatus(opts.exceptions, now);
   const minAgeDays = opts.days ?? exInfo.minAgeDays ?? DEFAULTS.days;
+  const activeExceptions = exInfo.exceptions.filter((ex) => !ex.expired);
 
   const deps = [];
-  if (opts.npm && existsSync(DEFAULTS.packageJson)) {
-    const pkgText = await readFile(DEFAULTS.packageJson, 'utf8');
-    const lockText = existsSync(DEFAULTS.npmLock) ? await readFile(DEFAULTS.npmLock, 'utf8') : null;
+  if (opts.npm) {
+    if (!existsSync(opts.packageJson)) {
+      throw new Error(`${opts.packageJson} not found (use --no-npm to skip)`);
+    }
+    const pkgText = await readFile(opts.packageJson, 'utf8');
+    const lockText = existsSync(opts.npmLock) ? await readFile(opts.npmLock, 'utf8') : null;
     deps.push(...parseNpmDirectDeps(pkgText, lockText));
   }
-  if (opts.cargo && existsSync(DEFAULTS.cargoToml)) {
-    const tomlText = await readFile(DEFAULTS.cargoToml, 'utf8');
-    const lockText = existsSync(DEFAULTS.cargoLock)
-      ? await readFile(DEFAULTS.cargoLock, 'utf8')
-      : null;
-    deps.push(...parseCargoDirectDeps(tomlText, lockText));
+  if (opts.cargo) {
+    if (!existsSync(opts.cargoToml)) {
+      throw new Error(`${opts.cargoToml} not found (use --no-cargo to skip)`);
+    }
+    deps.push(...(await resolveCargoDirectDeps(opts.cargoToml, opts.cargoLock)));
   }
 
   const results = await mapLimit(deps, opts.concurrency, async (dep) => {
@@ -507,6 +795,7 @@ async function main() {
       minAgeDays,
       now,
       includePrerelease: opts.includePrerelease,
+      exceptions: activeExceptions,
     });
   });
 
@@ -533,6 +822,7 @@ async function main() {
       bump: r.eligible.bump,
       published: r.eligible.published,
       ageDays: r.eligible.ageDays,
+      ...(r.eligible.exceptionAdvisory ? { exceptionAdvisory: r.eligible.exceptionAdvisory } : {}),
     })),
     inCooldown: pendingUpdates.map((r) => ({
       ecosystem: r.ecosystem,
@@ -545,7 +835,7 @@ async function main() {
       ageDays: r.pending.ageDays,
       allowedFrom: r.pending.allowedFrom,
     })),
-    exceptions: exInfo.exceptions,
+    exceptions: exInfo.exceptions.map(({ expiresAt: _expiresAt, ...rest }) => rest),
   };
 
   if (opts.json) {
@@ -572,8 +862,9 @@ function printReport(report) {
     console.log(`ELIGIBLE UPDATES (${report.eligibleUpdates.length}, safe to apply now):`);
     for (const u of report.eligibleUpdates) {
       const tag = u.bump.toUpperCase().padEnd(5);
+      const exNote = u.exceptionAdvisory ? `, exception: ${u.exceptionAdvisory}` : '';
       console.log(
-        `  ${u.ecosystem.padEnd(5)} ${tag} ${u.name}: ${u.current} -> ${u.target} (published ${u.published}, ${u.ageDays}d old)`,
+        `  ${u.ecosystem.padEnd(5)} ${tag} ${u.name}: ${u.current} -> ${u.target} (published ${u.published}, ${u.ageDays}d old${exNote})`,
       );
     }
     console.log(
@@ -602,12 +893,23 @@ function printReport(report) {
   }
 }
 
-main().then(
-  (code) => {
-    process.exitCode = code;
-  },
-  (err) => {
-    console.error(`ERROR ${err.message}`);
-    process.exitCode = 2;
-  },
-);
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isMainModule()) {
+  main().then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (err) => {
+      console.error(`ERROR ${err.message}`);
+      process.exitCode = 2;
+    },
+  );
+}

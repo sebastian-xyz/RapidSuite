@@ -36,6 +36,8 @@ export interface Settings {
 export interface SettingsResponse {
   settings: Settings;
   configCorrupted: boolean;
+  configReadError?: boolean;
+  configBackupFailed?: boolean;
 }
 
 export interface AppErrorPayload {

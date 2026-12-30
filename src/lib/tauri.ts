@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { PhysicalPosition, PhysicalSize } from '@tauri-apps/api/dpi';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open } from '@tauri-apps/plugin-dialog';
@@ -15,6 +16,14 @@ import type {
 export type ResizeDirection =
   'East' | 'North' | 'NorthEast' | 'NorthWest' | 'South' | 'SouthEast' | 'SouthWest' | 'West';
 
+export interface WindowBoundsAndScale {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scaleFactor: number;
+}
+
 const RUN_STATE_EVENT = 'app-run-state-changed';
 
 const DEFAULT_SETTINGS: Settings = {
@@ -26,6 +35,19 @@ const DEFAULT_SETTINGS: Settings = {
 /** Returns true when running inside a Tauri WebView runtime. */
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+/** Returns true when the current browser/WebView reports a macOS desktop platform. */
+export function isMacOsPlatform(): boolean {
+  if (typeof navigator === 'undefined') {
+    return false;
+  }
+  const platform = navigator.platform ?? '';
+  const userAgent = navigator.userAgent ?? '';
+  if (/mac/i.test(platform) && !/iphone|ipad|ipod/i.test(platform)) {
+    return true;
+  }
+  return /macintosh|mac os x/i.test(userAgent) && !/iphone|ipad|ipod/i.test(userAgent);
 }
 
 /** Detects all five workflow apps in parallel via the Rust backend. */
@@ -134,10 +156,64 @@ export async function closeMainWindow(): Promise<void> {
   await getCurrentWindow().close();
 }
 
-/** Starts a native window resize drag from a frameless window edge or corner. */
-export async function startWindowResizeDragging(direction: ResizeDirection): Promise<void> {
+/**
+ * Starts a native window resize drag from a frameless window edge or corner.
+ * Returns true if native resize succeeded, or false if unavailable or unsupported (e.g. macOS).
+ */
+export async function startWindowResizeDragging(direction: ResizeDirection): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    return false;
+  }
+  try {
+    await getCurrentWindow().startResizeDragging(direction);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Reads the current window outer position, outer size (physical pixels), and scale factor. */
+export async function getWindowBoundsAndScale(): Promise<WindowBoundsAndScale | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  try {
+    const win = getCurrentWindow();
+    const [position, size, scaleFactor] = await Promise.all([
+      win.outerPosition(),
+      win.outerSize(),
+      win.scaleFactor(),
+    ]);
+    const safeScale = Number.isFinite(scaleFactor) && scaleFactor > 0 ? scaleFactor : 1;
+    return {
+      x: position.x,
+      y: position.y,
+      width: size.width,
+      height: size.height,
+      scaleFactor: safeScale,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Applies physical outer position and size to the main window, swallowing transient IPC errors. */
+export async function applyWindowBounds(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+): Promise<void> {
   if (!isTauriRuntime()) {
     return;
   }
-  await getCurrentWindow().startResizeDragging(direction);
+  try {
+    const win = getCurrentWindow();
+    await Promise.all([
+      win.setPosition(new PhysicalPosition(Math.round(x), Math.round(y))),
+      win.setSize(new PhysicalSize(Math.round(width), Math.round(height))),
+    ]);
+  } catch {
+    // Ignore transient IPC errors during interactive programmatic window resizes.
+  }
 }

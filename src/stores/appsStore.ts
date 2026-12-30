@@ -14,6 +14,11 @@ export type OpenMenu = {
   kind: 'setup' | 'more';
 };
 
+let detectRequestCounter = 0;
+let mutationCounter = 0;
+const latestAppOpSeq = new Map<AppId, number>();
+const appAppliedSeq = new Map<AppId, number>();
+
 function extractErrorCode(error: unknown): string {
   if (typeof error === 'object' && error !== null && 'code' in error) {
     const code = (error as Partial<AppErrorPayload>).code;
@@ -61,20 +66,38 @@ export const useAppsStore = create<AppsState>((set, get) => ({
     if (get().scanning) {
       return;
     }
+    const requestId = ++detectRequestCounter;
+    const seqAtStart = mutationCounter;
     set({ scanning: true, errorCode: null });
     try {
       const detected = await detectApps();
-      const previousStates = new Map(get().apps.map((app) => [app.id, app.runState]));
-      const merged = detected.map((app) => ({
-        ...app,
-        runState: app.installed
-          ? app.runState !== 'idle'
-            ? app.runState
-            : (previousStates.get(app.id) ?? 'idle')
-          : 'idle',
-      }));
+      if (requestId !== detectRequestCounter) {
+        return;
+      }
+      const currentById = new Map(get().apps.map((app) => [app.id, app]));
+      const merged = detected.map((app) => {
+        const current = currentById.get(app.id);
+        if (current && (appAppliedSeq.get(app.id) ?? 0) > seqAtStart) {
+          return current;
+        }
+        let runState: RunState = 'idle';
+        if (app.installed) {
+          if (app.runState !== 'idle') {
+            runState = app.runState;
+          } else if (current && current.path === app.path) {
+            runState = current.runState;
+          }
+        }
+        return {
+          ...app,
+          runState,
+        };
+      });
       set({ apps: merged, scanning: false, initialized: true });
     } catch (error) {
+      if (requestId !== detectRequestCounter) {
+        return;
+      }
       set({
         scanning: false,
         initialized: true,
@@ -84,31 +107,47 @@ export const useAppsStore = create<AppsState>((set, get) => ({
   },
 
   saveAppPath: async (id, path) => {
+    const opSeq = ++mutationCounter;
+    latestAppOpSeq.set(id, opSeq);
     set({ errorCode: null });
     try {
       const updated = await setAppPath(id, path);
+      if (latestAppOpSeq.get(id) !== opSeq) {
+        return true;
+      }
+      appAppliedSeq.set(id, ++mutationCounter);
       set((state) => ({
         apps: state.apps.map((app) => (app.id === updated.id ? updated : app)),
         pathDialogAppId: null,
       }));
       return true;
     } catch (error) {
-      set({ errorCode: extractErrorCode(error) });
+      if (latestAppOpSeq.get(id) === opSeq) {
+        set({ errorCode: extractErrorCode(error) });
+      }
       return false;
     }
   },
 
   resetAppPath: async (id) => {
+    const opSeq = ++mutationCounter;
+    latestAppOpSeq.set(id, opSeq);
     set({ errorCode: null });
     try {
       const updated = await clearAppPath(id);
+      if (latestAppOpSeq.get(id) !== opSeq) {
+        return;
+      }
+      appAppliedSeq.set(id, ++mutationCounter);
       set((state) => ({
         apps: state.apps.map((app) => (app.id === updated.id ? updated : app)),
         openMenu: null,
         pathDialogAppId: null,
       }));
     } catch (error) {
-      set({ errorCode: extractErrorCode(error) });
+      if (latestAppOpSeq.get(id) === opSeq) {
+        set({ errorCode: extractErrorCode(error) });
+      }
     }
   },
 
@@ -184,10 +223,12 @@ export const useAppsStore = create<AppsState>((set, get) => ({
       apps: state.apps.map((app) => (app.id === id ? { ...app, runState } : app)),
     })),
 
-  updateAppStatus: (status) =>
+  updateAppStatus: (status) => {
+    appAppliedSeq.set(status.id, ++mutationCounter);
     set((state) => ({
       apps: state.apps.map((app) => (app.id === status.id ? status : app)),
-    })),
+    }));
+  },
 
   dismissError: () => set({ errorCode: null, launchFailedAppName: null }),
 }));

@@ -7,6 +7,8 @@ import { pickExecutableFile, validateAppPath } from '../lib/tauri';
 import type { AppId, AppStatus, PathValidation, SearchedLocation } from '../types/apps';
 
 const VALIDATION_DEBOUNCE_MS = 180;
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
 
 interface PathDialogProps {
   app: AppStatus;
@@ -38,24 +40,47 @@ export function PathDialog({ app, onApply, onReset, onGet, onClose }: PathDialog
   const { t } = useTranslation();
   const titleId = useId();
   const inputId = useId();
+  const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const currentAppIdRef = useRef<AppId>(app.id);
 
   const initialPath = app.customPath ?? app.path ?? '';
-  const [pathInput, setPathInput] = useState(initialPath);
+  const [inputState, setInputState] = useState<{ appId: AppId; value: string }>({
+    appId: app.id,
+    value: initialPath,
+  });
+  const pathInput = inputState.appId === app.id ? inputState.value : initialPath;
+  const setPathInput = (value: string) => setInputState({ appId: app.id, value });
+
   const [validationState, setValidationState] = useState<{
+    appId: AppId;
     input: string;
     result: PathValidation;
   } | null>(null);
   const [saving, setSaving] = useState(false);
 
+  useEffect(() => {
+    currentAppIdRef.current = app.id;
+  }, [app.id]);
+
   const trimmedInput = pathInput.trim();
   const validation =
-    trimmedInput && validationState?.input === trimmedInput ? validationState.result : null;
+    trimmedInput && validationState?.appId === app.id && validationState.input === trimmedInput
+      ? validationState.result
+      : null;
   const validating = Boolean(trimmedInput) && validation === null;
 
   useEffect(() => {
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     inputRef.current?.focus();
     inputRef.current?.select();
+
+    return () => {
+      if (previouslyFocused && previouslyFocused.isConnected) {
+        previouslyFocused.focus();
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -63,6 +88,38 @@ export function PathDialog({ app, onApply, onReset, onGet, onClose }: PathDialog
       if (event.key === 'Escape' && !saving) {
         event.preventDefault();
         onClose();
+        return;
+      }
+
+      if (event.key !== 'Tab') {
+        return;
+      }
+
+      const container = dialogRef.current;
+      if (!container) {
+        return;
+      }
+      const focusable = Array.from(
+        container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+      ).filter((el) => !el.hasAttribute('disabled') && el.tabIndex !== -1);
+
+      if (focusable.length === 0) {
+        event.preventDefault();
+        return;
+      }
+
+      const first = focusable[0]!;
+      const last = focusable[focusable.length - 1]!;
+      const active = document.activeElement;
+
+      if (event.shiftKey) {
+        if (active === first || !container.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !container.contains(active)) {
+        event.preventDefault();
+        first.focus();
       }
     };
     document.addEventListener('keydown', handleKeyDown);
@@ -74,17 +131,19 @@ export function PathDialog({ app, onApply, onReset, onGet, onClose }: PathDialog
       return;
     }
 
+    const targetAppId = app.id;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      void validateAppPath(app.id, trimmedInput)
+      void validateAppPath(targetAppId, trimmedInput)
         .then((result) => {
           if (!cancelled) {
-            setValidationState({ input: trimmedInput, result });
+            setValidationState({ appId: targetAppId, input: trimmedInput, result });
           }
         })
         .catch(() => {
           if (!cancelled) {
             setValidationState({
+              appId: targetAppId,
               input: trimmedInput,
               result: {
                 ok: false,
@@ -104,10 +163,15 @@ export function PathDialog({ app, onApply, onReset, onGet, onClose }: PathDialog
   }, [app.id, trimmedInput]);
 
   const handleBrowse = async () => {
-    const picked = await pickExecutableFile();
-    if (picked) {
-      setPathInput(picked);
-      inputRef.current?.focus();
+    const targetAppId = app.id;
+    try {
+      const picked = await pickExecutableFile();
+      if (picked && currentAppIdRef.current === targetAppId) {
+        setInputState({ appId: targetAppId, value: picked });
+        inputRef.current?.focus();
+      }
+    } catch {
+      // Ignore file-picker cancellation or native dialog IPC failures.
     }
   };
 
@@ -149,6 +213,7 @@ export function PathDialog({ app, onApply, onReset, onGet, onClose }: PathDialog
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}

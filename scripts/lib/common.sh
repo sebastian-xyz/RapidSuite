@@ -5,7 +5,7 @@
 # global-min-publish-age: both help enforce the 14-day dependency cooldown.
 # Older npm (>= 10.0.0) works locally when installing with `--before`; the
 # hard gate is scripts/check-dependency-cooldown.mjs.
-readonly MIN_NODE="22.0.0"
+readonly MIN_NODE="22.22.2"
 readonly MIN_NPM="10.0.0"
 readonly RECOMMENDED_NPM="11.10.0"
 readonly MIN_RUSTC="1.100.0"
@@ -61,7 +61,9 @@ check_toolchain() {
   version_ge "$node_v" "$MIN_NODE" || die "Node $node_v is too old, need >= $MIN_NODE."
   version_ge "$npm_v" "$MIN_NPM" || die "npm $npm_v is too old, need >= $MIN_NPM."
   if ! version_ge "$npm_v" "$RECOMMENDED_NPM"; then
-    warn "npm $npm_v < $RECOMMENDED_NPM (min-release-age ignored; pass --before=\"\$(date -u -d '14 days ago' +%Y-%m-%d)\" on npm install)."
+    local cutoff_date
+    cutoff_date="$(node -p "new Date(Date.now() - 14 * 864e5).toISOString().slice(0, 10)")"
+    warn "npm $npm_v < $RECOMMENDED_NPM (min-release-age ignored; pass --before=\"$cutoff_date\" on npm install)."
   fi
   version_ge "$rustc_v" "$MIN_RUSTC" || die "rustc $rustc_v is too old, need >= $MIN_RUSTC for global-min-publish-age. Run: rustup update"
   ok "node $node_v, npm $npm_v, rustc $rustc_v"
